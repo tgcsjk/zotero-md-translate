@@ -1,0 +1,22 @@
+{
+  "name": "zotero-md-translate",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Zotero 7-10 PDF-to-Markdown translation plugin with side-by-side split view, paragraph alignment, and local Agent HTTP API",
+  "packageManager": "pnpm@11.23.0",
+  "scripts": {
+    "build": "pnpm --filter @zmt/core build && pnpm --filter @zmt/zotero-plugin build && pnpm --filter @zmt/cli build",
+    "build:core": "pnpm --filter @zmt/core build",
+    "build:plugin": "pnpm --filter @zmt/zotero-plugin build",
+    "build:cli": "pnpm --filter @zmt/cli build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  }
+}

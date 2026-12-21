@@ -1,0 +1,270 @@
+import type {
+  BlockType,
+  TranslatedBlock,
+  ZmtDocument,
+  ZmtDocumentMeta,
+  ZmtMetaBlock,
+} from '../types.js';
+
+const MAX_SRC_LEN = 1600;
+const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)\s*-->\s*$/gm;
+const META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)\r?\n?\s*-->\s*$/;
+
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+export function truncateSourceText(text: string, maxLen = MAX_SRC_LEN): string {
+  const collapsed = collapseWhitespace(text);
+  if (collapsed.length <= maxLen) return collapsed;
+  return collapsed.slice(0, maxLen).trimEnd();
+}
+
+/**
+ * Escapes double hyphens inside JSON so it can NEVER terminate an HTML comment (`-->`).
+ */
+export function escapeForHtmlComment(json: string): string {
+  return json.replace(/--/g, '\\u002d\\u002d');
+}
+
+export function formatBlockMarkdown(block: TranslatedBlock): string {
+  const body = block.translated.trim();
+  if (!body) return '';
+  if (block.type === 'heading' && block.level && !/^#{1,6}\s/.test(body)) {
+    const level = Math.min(Math.max(Math.round(block.level), 1), 6);
+    return `${'#'.repeat(level)} ${body}`;
+  }
+  return body;
+}
+
+export type MetaWithoutBlocks = Omit<ZmtDocumentMeta, 'version' | 'coordSpace' | 'blocks' | 'createdAt'> & {
+  createdAt?: string;
+};
+
+export function serializeZmtMarkdown(
+  metaWithoutBlocks: MetaWithoutBlocks,
+  blocks: TranslatedBlock[]
+): string {
+  const normalizedBlocks: ZmtMetaBlock[] = blocks.map((b) => {
+    const metaBlock: ZmtMetaBlock = {
+      id: b.id,
+      page: b.page,
+      type: b.type,
+      src: truncateSourceText(b.src),
+    };
+    if (b.bbox) {
+      metaBlock.bbox = b.bbox.map((v) => Math.round(v)) as [number, number, number, number];
+    }
+    if (b.level !== undefined) {
+      metaBlock.level = b.level;
+    }
+    return metaBlock;
+  });
+
+  const meta: ZmtDocumentMeta = {
+    version: 1,
+    coordSpace: 'norm1000',
+    createdAt: metaWithoutBlocks.createdAt ?? new Date().toISOString(),
+    ...metaWithoutBlocks,
+    blocks: normalizedBlocks,
+  };
+
+  // Remove undefined keys cleanly via JSON round-trip
+  const metaJson = escapeForHtmlComment(JSON.stringify(meta));
+
+  const sections: string[] = [];
+  for (const block of blocks) {
+    const rendered = formatBlockMarkdown(block);
+    if (!rendered) continue;
+    sections.push(`<!-- zt:${block.id} -->\n${rendered}`);
+  }
+
+  const body = sections.join('\n\n');
+  return `${body}${body ? '\n\n' : ''}<!-- zt-meta:v1\n${metaJson}\n-->\n`;
+}
+
+function splitPlainMarkdownToBlocks(markdown: string): TranslatedBlock[] {
+  const trimmed = markdown.trim();
+  if (!trimmed) return [];
+
+  // Split by blank lines while preserving fenced code blocks and $$...$$ math blocks
+  const lines = trimmed.split(/\r?\n/);
+  const chunks: string[] = [];
+  let buf: string[] = [];
+  let inFence = false;
+  let inMath = false;
+
+  const flush = () => {
+    const text = buf.join('\n').trim();
+    if (text) chunks.push(text);
+    buf = [];
+  };
+
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      buf.push(line);
+      continue;
+    }
+    if (!inFence && /^\s*\$\$\s*$/.test(line)) {
+      inMath = !inMath;
+      buf.push(line);
+      continue;
+    }
+    if (!inFence && !inMath && line.trim() === '') {
+      flush();
+      continue;
+    }
+    buf.push(line);
+  }
+  flush();
+
+  return chunks.map((chunk, i) => {
+    const headingMatch = chunk.match(/^(#{1,6})\s+/);
+    let type: BlockType = 'text';
+    let level: number | undefined;
+    if (headingMatch) {
+      type = 'heading';
+      level = headingMatch[1].length;
+    } else if (/^\$\$[\s\S]*\$\$$/.test(chunk)) {
+      type = 'equation';
+    } else if (/^```[\s\S]*```$/.test(chunk)) {
+      type = 'code';
+    } else if (/^\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(chunk)) {
+      type = 'table';
+    } else if (/^(\s*[-*+]|\s*\d+\.)\s+/m.test(chunk)) {
+      type = 'list';
+    }
+    return {
+      id: `b${i}`,
+      page: 0,
+      type,
+      level,
+      src: '',
+      translated: chunk,
+    };
+  });
+}
+
+function parseAnchorSections(body: string): Map<string, string> {
+  const map = new Map<string, string>();
+  BLOCK_ANCHOR_RE.lastIndex = 0;
+  const matches: Array<{ id: string; start: number; contentStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = BLOCK_ANCHOR_RE.exec(body)) !== null) {
+    matches.push({
+      id: match[1],
+      start: match.index,
+      contentStart: match.index + match[0].length,
+    });
+  }
+
+  for (let i = 0; i < matches.length; i++) {
+    const cur = matches[i];
+    const end = i + 1 < matches.length ? matches[i + 1].start : body.length;
+    const content = body.slice(cur.contentStart, end).trim();
+    map.set(cur.id, content);
+  }
+  return map;
+}
+
+export function parseZmtMarkdown(markdown: string): ZmtDocument {
+  const metaMatch = markdown.match(META_COMMENT_RE);
+
+  if (!metaMatch) {
+    const blocks = splitPlainMarkdownToBlocks(markdown);
+    return {
+      meta: {
+        version: 1,
+        coordSpace: 'norm1000',
+        createdAt: new Date().toISOString(),
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          page: b.page,
+          type: b.type,
+          src: b.src,
+          ...(b.level !== undefined ? { level: b.level } : {}),
+        })),
+      },
+      blocks,
+      markdown,
+    };
+  }
+
+  const body = markdown.slice(0, metaMatch.index).trim();
+  const rawJson = metaMatch[1].trim();
+  let parsedMeta: ZmtDocumentMeta;
+  try {
+    parsedMeta = JSON.parse(rawJson) as ZmtDocumentMeta;
+  } catch {
+    // Fallback if metadata JSON was manually corrupted
+    const blocks = splitPlainMarkdownToBlocks(body);
+    return {
+      meta: {
+        version: 1,
+        coordSpace: 'norm1000',
+        createdAt: new Date().toISOString(),
+        blocks: blocks.map((b) => ({
+          id: b.id,
+          page: b.page,
+          type: b.type,
+          src: b.src,
+          ...(b.level !== undefined ? { level: b.level } : {}),
+        })),
+      },
+      blocks,
+      markdown,
+    };
+  }
+
+  const anchorMap = parseAnchorSections(body);
+  const metaBlocks = Array.isArray(parsedMeta.blocks) ? parsedMeta.blocks : [];
+  const seenIds = new Set<string>();
+  const blocks: TranslatedBlock[] = [];
+
+  for (const mb of metaBlocks) {
+    seenIds.add(mb.id);
+    const translated = anchorMap.get(mb.id) ?? '';
+    if (!translated && mb.type !== 'equation') {
+      // Keep block even if user cleared it in Obsidian, so index stays aligned
+    }
+    blocks.push({
+      id: mb.id,
+      page: typeof mb.page === 'number' ? mb.page : 0,
+      type: mb.type ?? 'text',
+      ...(mb.bbox ? { bbox: mb.bbox } : {}),
+      ...(mb.level !== undefined ? { level: mb.level } : {}),
+      src: mb.src ?? '',
+      translated,
+    });
+  }
+
+  // Also keep any user-added anchored sections that weren't in metadata
+  for (const [id, content] of anchorMap.entries()) {
+    if (!seenIds.has(id) && content) {
+      blocks.push({
+        id,
+        page: blocks.length > 0 ? blocks[blocks.length - 1].page : 0,
+        type: 'text',
+        src: '',
+        translated: content,
+      });
+    }
+  }
+
+  // If metadata existed but body had no anchors at all (e.g. user stripped comments in an editor)
+  if (anchorMap.size === 0 && body.length > 0) {
+    const fallbackBlocks = splitPlainMarkdownToBlocks(body);
+    return {
+      meta: parsedMeta,
+      blocks: fallbackBlocks,
+      markdown,
+    };
+  }
+
+  return {
+    meta: parsedMeta,
+    blocks,
+    markdown,
+  };
+}

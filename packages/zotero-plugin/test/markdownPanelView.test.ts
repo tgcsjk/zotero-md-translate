@@ -1,0 +1,101 @@
+import { describe, expect, it, vi } from 'vitest';
+import { OpenAITranslator, type SourceBlock, type TranslatedBlock } from '@zmt/core';
+import { MarkdownBlockRenderer } from '../src/markdownPanelView';
+import { SplitPanelManager, type SplitPanelCallbacks } from '../src/splitPanelManager';
+
+function makeXhtmlHost() {
+  // The Zotero window is XML, so only a template owned by a separate HTML
+  // document can parse the HTML emitted by Markdown-it and KaTeX.
+  const template = { innerHTML: '', content: {} };
+  const createElement = vi.fn(() => template);
+  const importNode = vi.fn(() => ({}));
+  const ownerDocument = {
+    implementation: { createHTMLDocument: vi.fn(() => ({ createElement })) },
+    importNode,
+  };
+  const article = {
+    ownerDocument,
+    set innerHTML(_value: string) {
+      throw new DOMException('An invalid or illegal string was specified', 'SyntaxError');
+    },
+    replaceChildren: vi.fn(),
+    classList: { add: vi.fn() },
+    textContent: '',
+  };
+  return { article, createElement, template, importNode };
+}
+
+describe('Zotero XHTML panel', () => {
+  it.each([
+    ['第一作者  \n第二作者', '<br>'],
+    ['---', '<hr>'],
+    ['![示意图](diagram.png)', '<img '],
+    ['A\u000bB', 'A\u000bB'],
+    ['公式 $x^2$', 'class="katex"'],
+    ['| A | B |\n|---|---|\n| 1 | 2 |', '<table>'],
+    ['<script>alert(1)</script>', '&lt;script&gt;'],
+  ])('parses generated HTML in an inert template for %j', (markdown, expected) => {
+    const { article, template, createElement, importNode } = makeXhtmlHost();
+    const renderer = new MarkdownBlockRenderer();
+    expect(renderer.render(article as unknown as HTMLElement, markdown)).toBe(true);
+    expect(createElement).toHaveBeenCalledWith('template');
+    expect(template.innerHTML).toContain(expected);
+    expect(importNode).toHaveBeenCalledWith(template.content, true);
+    expect(article.replaceChildren).toHaveBeenCalledWith(importNode.mock.results[0].value);
+  });
+
+  it('uses plain text for one failed block and still renders the following block', () => {
+    const renderer = new MarkdownBlockRenderer();
+    const { article, template, importNode } = makeXhtmlHost();
+    importNode.mockImplementationOnce(() => { throw new DOMException('invalid', 'SyntaxError'); });
+    const text = '**原始译文**  \n第二行';
+    expect(renderer.render(article as unknown as HTMLElement, text)).toBe(false);
+    expect(article.textContent).toBe(text);
+    expect(article.classList.add).toHaveBeenCalledWith('zmt-block-plain');
+    const next = makeXhtmlHost().article;
+    expect(renderer.render(next as unknown as HTMLElement, '**下一段**')).toBe(true);
+    expect(template.innerHTML).toContain('<strong>下一段</strong>');
+    expect(template.innerHTML).not.toContain('原始译文');
+  });
+
+  it('continues after a preview exception at 16/217 without repeating calls or masking API failures', async () => {
+    const manager = new SplitPanelManager('test', {} as SplitPanelCallbacks);
+    const view = {
+      startRun: vi.fn(),
+      setStep: vi.fn(),
+      appendLog: vi.fn(),
+      showPartialBlocks: vi.fn((blocks: TranslatedBlock[]) => {
+        if (blocks[0].translated) throw new DOMException('invalid', 'SyntaxError');
+      }),
+    };
+    const session = { view };
+    const sessions = (manager as unknown as { sessions: Map<string, typeof session> }).sessions;
+    sessions.set('test', session);
+    const src: SourceBlock[] = Array.from({ length: 217 }, (_, i) => ({
+      id: 'b' + i, page: 0, type: 'text', src: 'Source ' + i,
+    }));
+    const fetchImpl = vi.fn(async () => {
+      const output = Object.fromEntries(src.map((block) => [block.id, '译文 ' + block.id]));
+      return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+    });
+    const translator = new OpenAITranslator({
+      baseUrl: 'https://test.invalid', apiKey: '', model: 'test', fetchImpl, translationMode: 'small',
+    });
+    const translate = () => translator.translateBlocks(src, {
+      onProgress: (event) => manager.showProgress('test', event),
+    });
+    manager.startRun('test', 'test');
+    const blocks = await translate();
+    expect(blocks).toHaveLength(217);
+    expect(blocks[216].translated).toBe('译文 b216');
+    expect(fetchImpl).toHaveBeenCalledTimes(14);
+    expect(view.appendLog).toHaveBeenCalledExactlyOnceWith('warn', expect.stringContaining('翻译将继续'));
+    expect(view.showPartialBlocks).toHaveBeenCalledTimes(2);
+    expect(view.setStep).toHaveBeenLastCalledWith('translating', expect.any(String), 217, 217);
+
+    manager.startRun('test', 'retry');
+    fetchImpl.mockResolvedValueOnce(new Response('Invalid API key', { status: 401 }));
+    await expect(translate()).rejects.toThrow(/401/);
+    expect(view.showPartialBlocks).toHaveBeenCalledTimes(3);
+  });
+});

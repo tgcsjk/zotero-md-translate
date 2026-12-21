@@ -1,0 +1,258 @@
+import esbuild from 'esbuild';
+import { zipSync } from 'fflate';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgRoot = path.resolve(__dirname, '..');
+const addonSrc = path.join(pkgRoot, 'addon');
+const buildRoot = path.join(pkgRoot, 'build', 'addon');
+const distRoot = path.join(pkgRoot, 'dist');
+const generatedStylesPath = path.join(pkgRoot, 'src', 'generatedStyles.ts');
+
+const manifest = JSON.parse(fs.readFileSync(path.join(addonSrc, 'manifest.json'), 'utf8'));
+const xpiName = `zotero-md-translate-${manifest.version}.xpi`;
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(crcInput), 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+function insideRoundedRect(x, y, rx, ry, rw, rh, r) {
+  if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) return false;
+  const cx = x < rx + r ? rx + r : x >= rx + rw - r ? rx + rw - r - 1 : x;
+  const cy = y < ry + r ? ry + r : y >= ry + rh - r ? ry + rh - r - 1 : y;
+  const dx = x - cx;
+  const dy = y - cy;
+  return dx * dx + dy * dy <= r * r;
+}
+
+function generateIconPng(size) {
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  const s = (v) => (v / 48) * size;
+
+  const setPx = (x, y, r, g, b, a = 255) => {
+    const offset = y * (size * 4 + 1) + 1 + x * 4;
+    raw[offset] = r;
+    raw[offset + 1] = g;
+    raw[offset + 2] = b;
+    raw[offset + 3] = a;
+  };
+
+  for (let y = 0; y < size; y++) {
+    raw[y * (size * 4 + 1)] = 0; // filter type 0 (None)
+    for (let x = 0; x < size; x++) {
+      if (!insideRoundedRect(x, y, s(2), s(2), s(44), s(44), s(10))) {
+        setPx(x, y, 0, 0, 0, 0);
+        continue;
+      }
+      setPx(x, y, 37, 99, 235, 255);
+      if (insideRoundedRect(x, y, s(9), s(10), s(13), s(28), s(2.5))) {
+        setPx(x, y, 219, 234, 254, 255);
+      }
+      if (insideRoundedRect(x, y, s(26), s(10), s(13), s(28), s(2.5))) {
+        setPx(x, y, 255, 255, 255, 255);
+      }
+      const inLeftLine =
+        (x >= s(12) && x < s(19) && y >= s(16) && y < s(18.2)) ||
+        (x >= s(12) && x < s(19) && y >= s(21) && y < s(23.2)) ||
+        (x >= s(12) && x < s(17) && y >= s(26) && y < s(28.2));
+      if (inLeftLine) setPx(x, y, 37, 99, 235, 255);
+      const inRightLine =
+        (x >= s(29) && x < s(36) && y >= s(16) && y < s(18.2)) ||
+        (x >= s(29) && x < s(36) && y >= s(21) && y < s(23.2)) ||
+        (x >= s(29) && x < s(35) && y >= s(26) && y < s(28.2)) ||
+        (x >= s(29) && x < s(33) && y >= s(31) && y < s(33.2));
+      if (inRightLine) setPx(x, y, 15, 23, 42, 255);
+      if (x >= s(20.5) && x < s(27.5) && y >= s(22.5) && y < s(25.5)) {
+        setPx(x, y, 245, 158, 11, 255);
+      }
+    }
+  }
+
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const idat = deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    signature,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', idat),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function generateStylesModule() {
+  const panelCss = fs.readFileSync(path.join(addonSrc, 'content', 'panel.css'), 'utf8');
+  const katexCss = fs.readFileSync(
+    path.join(pkgRoot, 'node_modules', 'katex', 'dist', 'katex.min.css'),
+    'utf8'
+  );
+
+  // Extract all @font-face blocks and rewrite URLs to woff2-only chrome://zmt/... paths
+  const fontFaceBlocks = [];
+  const rulesWithoutFontFace = katexCss.replace(/@font-face\{[^}]*\}/g, (block) => {
+    const rewritten = block.replace(/src:[^;}]+/, (srcDecl) => {
+      const m = srcDecl.match(/url\(fonts\/([^)]+\.woff2)\)\s*format\("woff2"\)/);
+      if (m) {
+        return `src:url(chrome://zmt/content/assets/katex/fonts/${m[1]}) format("woff2")`;
+      }
+      return srcDecl;
+    });
+    fontFaceBlocks.push(rewritten);
+    return '';
+  });
+
+  // Remove global body rule from KaTeX CSS so we never pollute Zotero's main document
+  const safeRules = rulesWithoutFontFace.replace(/body\{[^}]*\}/g, '');
+
+  const content = [
+    '// Auto-generated by scripts/build.mjs — do not edit manually.',
+    `export const PANEL_CSS = ${JSON.stringify(panelCss)};`,
+    `export const KATEX_FONTFACE_CSS = ${JSON.stringify(fontFaceBlocks.join('\n'))};`,
+    `export const KATEX_RULES_CSS = ${JSON.stringify(safeRules)};`,
+    '',
+  ].join('\n');
+
+  fs.writeFileSync(generatedStylesPath, content, 'utf8');
+}
+
+function cleanDir(dir) {
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function copyDir(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDir(srcPath, destPath);
+    } else {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function collectFilesWithDirs(rootDir, currentDir = rootDir, out = {}) {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const fullPath = path.join(currentDir, entry.name);
+    const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
+    if (entry.isDirectory()) {
+      out[`${relPath}/`] = [
+        new Uint8Array(0),
+        { level: 0, os: 3, attrs: (0o040755 << 16) | 0x10 },
+      ];
+      collectFilesWithDirs(rootDir, fullPath, out);
+    } else {
+      out[relPath] = [
+        new Uint8Array(fs.readFileSync(fullPath)),
+        { level: 6, os: 3, attrs: 0o100644 << 16 },
+      ];
+    }
+  }
+  return out;
+}
+
+async function build() {
+  cleanDir(buildRoot);
+  fs.mkdirSync(distRoot, { recursive: true });
+
+  // 1. Generate inline CSS module (panel CSS + KaTeX rules + chrome://zmt/ font-faces)
+  generateStylesModule();
+
+  // 2. Copy static addon files (manifest.json, bootstrap.js, prefs.js, content/*)
+  copyDir(addonSrc, buildRoot);
+
+  // 3. Generate valid PNG icons (48x48 and 96x96) for Zotero manifest.json compatibility
+  const iconsDest = path.join(buildRoot, 'content', 'icons');
+  fs.mkdirSync(iconsDest, { recursive: true });
+  fs.writeFileSync(path.join(iconsDest, 'favicon-48.png'), generateIconPng(48));
+  fs.writeFileSync(path.join(iconsDest, 'favicon-96.png'), generateIconPng(96));
+
+  // 4. Copy offline KaTeX woff2 fonts into content/assets/katex/fonts/
+  const katexDist = path.join(pkgRoot, 'node_modules', 'katex', 'dist');
+  const katexFontsDest = path.join(buildRoot, 'content', 'assets', 'katex', 'fonts');
+  fs.mkdirSync(katexFontsDest, { recursive: true });
+  for (const file of fs.readdirSync(path.join(katexDist, 'fonts'))) {
+    if (file.endsWith('.woff2')) {
+      fs.copyFileSync(path.join(katexDist, 'fonts', file), path.join(katexFontsDest, file));
+    }
+  }
+
+  // 5. Bundle main.ts (IIFE for Services.scriptloader.loadSubScript, includes Shadow DOM MarkdownPanelView)
+  const scriptsDest = path.join(buildRoot, 'content', 'scripts');
+  fs.mkdirSync(scriptsDest, { recursive: true });
+
+  await esbuild.build({
+    entryPoints: [path.join(pkgRoot, 'src', 'main.ts')],
+    outfile: path.join(scriptsDest, 'main.js'),
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['firefox115'],
+    sourcemap: false,
+    logLevel: 'info',
+  });
+
+  // 6. Bundle prefsPane.ts (IIFE for preferences.xhtml)
+  await esbuild.build({
+    entryPoints: [path.join(pkgRoot, 'src', 'prefsPane.ts')],
+    outfile: path.join(scriptsDest, 'prefsPane.js'),
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['firefox115'],
+    sourcemap: false,
+    logLevel: 'info',
+  });
+
+  // 7. Zip build/addon into dist/zotero-md-translate-<version>.xpi using POSIX paths, explicit dirs & UNIX attrs
+  const files = collectFilesWithDirs(buildRoot);
+  const zipped = zipSync(files);
+  const xpiPath = path.join(distRoot, xpiName);
+  fs.writeFileSync(xpiPath, zipped);
+
+  console.log(`Built ${xpiPath} (${Object.keys(files).length} entries, ${(zipped.byteLength / 1024).toFixed(1)} KB)`);
+}
+
+build().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

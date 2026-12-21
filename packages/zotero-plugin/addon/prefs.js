@@ -1,0 +1,17 @@
+pref("extensions.zotero.zmt.parserProvider", "mineru");
+pref("extensions.zotero.zmt.mineruBaseUrl", "https://mineru.net");
+pref("extensions.zotero.zmt.mineruApiToken", "");
+pref("extensions.zotero.zmt.mineruModelVersion", "vlm");
+pref("extensions.zotero.zmt.mineruDownloadMode", "ask");
+pref("extensions.zotero.zmt.cacheMinerU", true);
+pref("extensions.zotero.zmt.llmBaseUrl", "https://api.openai.com/v1");
+pref("extensions.zotero.zmt.llmApiKey", "");
+pref("extensions.zotero.zmt.llmModel", "gpt-4o-mini");
+pref("extensions.zotero.zmt.targetLang", "zh-CN");
+pref("extensions.zotero.zmt.translationMode", "auto");
+pref("extensions.zotero.zmt.translationPrompt", "");
+pref("extensions.zotero.zmt.filterNonContent", true);
+pref("extensions.zotero.zmt.autoFollowSelection", true);
+pref("extensions.zotero.zmt.splitRatio", "0.46");
+pref("extensions.zotero.zmt.enableLocalApi", true);
+pref("extensions.zotero.zmt.localApiToken", "");

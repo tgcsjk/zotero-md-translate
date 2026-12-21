@@ -1,0 +1,17 @@
+{
+  "name": "@zmt/cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "zmt": "./dist/zmt.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@zmt/core": "workspace:*"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "Zotero MD Translate",
+  "version": "0.2.1",
+  "description": "Side-by-side Markdown translation for Zotero PDF Reader with selection-to-translation sync and local Agent HTTP API.",
+  "author": "tgcsjk",
+  "homepage_url": "https://github.com/tgcsjk/zotero-md-translate",
+  "icons": {
+    "48": "content/icons/favicon-48.png",
+    "96": "content/icons/favicon-96.png"
+  },
+  "applications": {
+    "zotero": {
+      "id": "zotero-md-translate@local.dev",
+      "update_url": "https://raw.githubusercontent.com/tgcsjk/zotero-md-translate/main/updates.json",
+      "strict_min_version": "6.999",
+      "strict_max_version": "10.*"
+    }
+  }
+}

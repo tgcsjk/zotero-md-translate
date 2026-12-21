@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+*.xpi
+.DS_Store
+Thumbs.db
+*.log
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+coverage/
+packages/zotero-plugin/src/generatedStyles.ts
+promo-video/
+PROJECT_HANDOFF.md

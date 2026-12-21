@@ -1,0 +1,146 @@
+<vbox id="zmt-prefs-root"
+      xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml"
+      onload="if (typeof ZMT_Preferences !== 'undefined') ZMT_Preferences.init(document);"
+      style="padding: 8px 4px; max-width: 720px;">
+
+  <html:div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; padding: 0 4px;">
+    <html:label style="display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer;">
+      <html:input id="zmt-show-secrets" type="checkbox" />
+      显示已保存的 API 密钥
+    </html:label>
+    <html:span id="zmt-save-status" style="font-size: 12px; color: #16a34a; min-height: 16px;"></html:span>
+  </html:div>
+
+  <groupbox style="margin-bottom: 12px;">
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">PDF 解析设置（Parser）</html:h2></label>
+
+    <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; padding: 6px 4px;">
+      <html:label for="zmt-parser-provider">解析引擎</html:label>
+      <html:select id="zmt-parser-provider" data-zmt-key="parserProvider" style="padding: 4px 6px;">
+        <html:option value="mineru">MinerU 云端 API v4（推荐：公式/双栏/表格最佳）</html:option>
+        <html:option value="pdfjs">Zotero 内置 PDF.js（零 API Key 兜底）</html:option>
+      </html:select>
+
+      <html:label for="zmt-mineru-base-url">MinerU Base URL</html:label>
+      <html:input id="zmt-mineru-base-url" type="text" data-zmt-key="mineruBaseUrl" placeholder="https://mineru.net" style="padding: 4px 6px;" />
+
+      <html:label for="zmt-mineru-token">MinerU API Token</html:label>
+      <html:input id="zmt-mineru-token" type="password" data-zmt-key="mineruApiToken" placeholder="粘贴 MinerU Bearer Token" style="padding: 4px 6px;" />
+
+      <html:label for="zmt-mineru-model">MinerU 模型版本</html:label>
+      <html:select id="zmt-mineru-model" data-zmt-key="mineruModelVersion" style="padding: 4px 6px;">
+        <html:option value="vlm">vlm（高精度视觉多模态）</html:option>
+        <html:option value="pipeline">pipeline（标准高速）</html:option>
+      </html:select>
+
+      <html:label for="zmt-mineru-download">MinerU 结果下载</html:label>
+      <html:select id="zmt-mineru-download" data-zmt-key="mineruDownloadMode" style="padding: 4px 6px;">
+        <html:option value="ask">下载失败时询问是否直连（Windows）</html:option>
+        <html:option value="auto">下载失败后自动直连（Windows）</html:option>
+        <html:option value="zotero">仅使用 Zotero 网络</html:option>
+      </html:select>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
+        直连仅用于下载 MinerU 官方结果包。Windows 系统 curl 会跳过代理，用阿里公共 DNS 加密查询下载域名。PDF 上传和翻译仍使用原网络。
+      </html:div>
+      <html:label for="zmt-cache-mineru">MinerU 解析缓存</html:label>
+      <html:div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <html:label style="display: flex; align-items: center; gap: 6px;">
+          <html:input id="zmt-cache-mineru" type="checkbox" data-zmt-key="cacheMinerU" />
+          在本机保存并复用解析结果
+        </html:label>
+        <html:button type="button" id="zmt-clear-mineru-cache">清空解析缓存</html:button>
+        <html:span id="zmt-cache-status" role="status" style="font-size: 12px;"></html:span>
+      </html:div>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
+        原文和坐标保存在本机 Zotero 配置目录。换翻译模型时可直接重译。按住 Shift 点击「翻译 / 重译」可重新解析当前文献。关闭此选项会停止读写，已有缓存可单独清空。
+      </html:div>
+    </html:div>
+  </groupbox>
+
+  <groupbox style="margin-bottom: 12px;">
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">翻译模型设置（OpenAI 兼容 API）</html:h2></label>
+
+    <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; padding: 6px 4px;">
+      <html:label for="zmt-llm-base-url">API Base URL</html:label>
+      <html:input id="zmt-llm-base-url" type="text" data-zmt-key="llmBaseUrl" placeholder="https://api.openai.com/v1 或 https://api.deepseek.com/v1" style="padding: 4px 6px;" />
+
+      <html:label for="zmt-llm-api-key">API Key</html:label>
+      <html:input id="zmt-llm-api-key" type="password" data-zmt-key="llmApiKey" placeholder="sk-..." style="padding: 4px 6px;" />
+
+      <html:label for="zmt-llm-model">模型名称</html:label>
+      <html:input id="zmt-llm-model" type="text" data-zmt-key="llmModel" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash" style="padding: 4px 6px;" />
+
+      <html:label for="zmt-target-lang">目标语言</html:label>
+      <html:input id="zmt-target-lang" type="text" data-zmt-key="targetLang" placeholder="zh-CN 或 简体中文" style="padding: 4px 6px;" />
+    </html:div>
+  </groupbox>
+
+  <groupbox style="margin-bottom: 12px;">
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">翻译内容与上下文</html:h2></label>
+    <html:div style="display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 8px 12px; align-items: center; padding: 6px 4px;">
+      <html:label for="zmt-translation-mode">翻译方式</html:label>
+      <html:select id="zmt-translation-mode" data-zmt-key="translationMode" style="padding: 4px 6px;">
+        <html:option value="auto">自动（短文整篇，长文分批）</html:option>
+        <html:option value="small">小批量（适合输出较短的模型）</html:option>
+      </html:select>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
+        请求会附带可用的题名和期刊信息，让模型结合原文判断术语含义。分批时会附上部分前文和译文。
+      </html:div>
+      <html:label for="zmt-translation-prompt" style="align-self: start; padding-top: 5px;">补充提示词（可选）</html:label>
+      <html:textarea id="zmt-translation-prompt" data-zmt-key="translationPrompt" rows="3"
+        placeholder="例如：专业术语首次出现时保留英文原词。也可以在这里指定术语译法。"
+        style="width: 100%; padding: 6px; resize: vertical; box-sizing: border-box; font: inherit;"></html:textarea>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
+        此处的要求会随每篇文献发送给模型。留空即可使用内置学术翻译提示词。
+      </html:div>
+      <html:label for="zmt-filter-non-content">内容筛选</html:label>
+      <html:label style="display: flex; align-items: center; gap: 6px;">
+        <html:input id="zmt-filter-non-content" type="checkbox" data-zmt-key="filterNonContent" />
+        略去页眉页脚，作者、单位和参考文献保留原文
+      </html:label>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
+        识别出的上述内容不发送给翻译模型。版式特殊或需要翻译参考文献时可关闭。独立公式和代码始终保留原文。
+      </html:div>
+    </html:div>
+  </groupbox>
+
+  <groupbox style="margin-bottom: 12px;">
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">阅读与联动设置</html:h2></label>
+
+    <html:div style="display: flex; flex-direction: column; gap: 8px; padding: 6px 4px;">
+      <html:label style="display: flex; align-items: center; gap: 8px;">
+        <html:input id="zmt-auto-follow" type="checkbox" data-zmt-key="autoFollowSelection" />
+        在左侧 PDF 中划选段落后自动定位到右侧 Markdown 译文
+      </html:label>
+      <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center;">
+        <html:label for="zmt-split-ratio">默认右侧面板宽度比例</html:label>
+        <html:input id="zmt-split-ratio" type="text" data-zmt-key="splitRatio" placeholder="0.46" style="width: 120px; padding: 4px 6px;" />
+      </html:div>
+    </html:div>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">本地 Agent HTTP 接口（供 CLI / AI Agent 调用）</html:h2></label>
+
+    <html:div style="display: flex; flex-direction: column; gap: 8px; padding: 6px 4px;">
+      <html:label style="display: flex; align-items: center; gap: 8px;">
+        <html:input id="zmt-enable-local-api" type="checkbox" data-zmt-key="enableLocalApi" />
+        启用本地 HTTP 接口（http://127.0.0.1:23119/zmt/*）
+      </html:label>
+      <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center;">
+        <html:label for="zmt-local-token">访问令牌（可选）</html:label>
+        <html:input id="zmt-local-token" type="password" data-zmt-key="localApiToken" placeholder="留空表示仅限本机免令牌访问" style="padding: 4px 6px;" />
+      </html:div>
+      <html:p style="margin: 2px 0 0 0; font-size: 12px; opacity: 0.78;">
+        提示：需在 Zotero「设置 → 高级」中勾选「允许此计算机上的其他应用程序与 Zotero 通信」。可用接口：
+        <html:code>GET /zmt/status</html:code>、
+        <html:code>GET /zmt/items</html:code>、
+        <html:code>POST /zmt/extract</html:code>、
+        <html:code>POST /zmt/translate</html:code>、
+        <html:code>POST /zmt/import</html:code>。
+      </html:p>
+    </html:div>
+  </groupbox>
+
+</vbox>
