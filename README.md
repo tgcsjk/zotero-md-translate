@@ -89,12 +89,12 @@ pnpm run build
 ## 什么是 MinerU？如何获取 API Token
 
 ### MinerU 是什么？
-**[MinerU](https://mineru.net)** 是由上海人工智能实验室 OpenDataLab 团队推出的高精度开源学术 PDF 解析引擎，专门擅长处理**双栏排版、复杂数学公式（直接识别为 LaTeX）、表格、图表题注与阅读顺序**。
+**[MinerU](https://mineru.net)** 是由上海人工智能实验室 OpenDataLab 团队推出的**免费**高精度开源学术 PDF 解析引擎，专门擅长处理**双栏排版、复杂数学公式（直接识别为 LaTeX）、表格、图表题注与阅读顺序**。
 
 可以把它理解成“**把 PDF 准确读成干净 Markdown 的眼睛**”——有了它，论文里的公式才能保持清晰、准确、可复制且不乱码，再交给翻译模型处理。
 
 ### 如何获取 MinerU API Token（手把手教程）
-1. 打开 MinerU 官网：[https://mineru.net](https://mineru.net)，注册并登录账号。
+1. 打开 MinerU 官网：[https://mineru.net](https://mineru.net)，免费注册并登录账号。
 2. 在控制台进入 **API 管理 / API Token** 页面（参考路径：[https://mineru.net/apiManage/token](https://mineru.net/apiManage/token)）；如首次使用提示申请/开通 API 权限，按页面提示完成即可。
 3. 点击 **创建 API Token**，填写一个方便记忆的名称（如 `zotero`）并确认生成。
 4. 复制生成的 Token 字符串——注意：**直接粘贴原始 Token 即可，不要在前面加 `Bearer `**（如果日后 Token 过期，回到同一页面重新创建一个并替换即可）。
