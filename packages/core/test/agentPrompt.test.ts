@@ -117,4 +117,53 @@ describe('agent prompt package and lossless hydration', () => {
     expect(plain.hydrated).toBe(false);
     expect(plain.doc.blocks.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('propagates restructured keep metadata (email/DOI/PACS) and translatable TOC role through agent package', () => {
+    const blocks: SourceBlock[] = [
+      blk('b0', 0, 'Quantum Review', 'heading', { level: 1 }),
+      blk('b1', 0, 'Alice Smith', 'text', { role: 'author' }),
+      blk('b2', 0, 'Example University', 'text', { role: 'affiliation' }),
+      blk('b3', 0, 'Abstract', 'heading', { level: 2 }),
+      blk('b4', 0, 'A concise summary of the review.', 'text'),
+      blk('b5', 0, 'Contents', 'heading', { level: 2 }),
+      blk('b6', 0, 'I. Introduction .... 1\nII. Model .... 5', 'text'),
+      blk('b7', 0, 'I. Introduction', 'heading', { level: 2 }),
+      blk('b8', 0, 'Intro paragraph that continues across the', 'text', { bbox: [80, 820, 480, 900] }),
+      blk('b9', 0, '*Electronic address: alice@example.org', 'footnote', { bbox: [80, 910, 450, 940] }),
+      blk('b10', 1, 'page boundary seamlessly.', 'text', { bbox: [80, 100, 480, 180] }),
+      blk('b11', 0, 'DOI: 10.1103/RevModPhys.90.015001 PACS numbers: 74.20.-z', 'other', {
+        role: 'running',
+        bbox: [80, 945, 920, 980],
+      }),
+    ];
+
+    const pkg = buildAgentSourcePackage(blocks, { parser: 'mineru-cloud-v4' });
+    // Email and DOI/PACS must be marked keep and NOT duplicated
+    expect(pkg.sourceMarkdown).toContain('<!-- zt:b9 keep -->\n*Electronic address: alice@example.org');
+    expect(pkg.sourceMarkdown).toContain('<!-- zt:b11 keep -->\nDOI: 10.1103/RevModPhys.90.015001  \nPACS numbers: 74.20.-z');
+    // Merged paragraph stays in one block with starting page=0
+    expect(pkg.sourceMarkdown).toContain('Intro paragraph that continues across the page boundary seamlessly.');
+    expect(pkg.meta.blocks.find((b) => b.id === 'b8')?.page).toBe(0);
+    // TOC is NOT marked keep and keeps role='toc' + unified (p. N)
+    expect(pkg.sourceMarkdown).toContain('<!-- zt:b6 -->\n- I. Introduction (p. 1)\n- II. Model (p. 5)');
+    expect(pkg.meta.blocks.find((b) => b.id === 'b6')?.role).toBe('toc');
+
+    // Prompt mentions untranslated metadata & TOC hierarchy
+    const prompt = renderAgentPrompt({
+      sourcePath: '/tmp/source.md',
+      outputPath: '/tmp/out.zh.md',
+      targetLang: '简体中文',
+      blockCount: pkg.visibleBlocks,
+    });
+    expect(prompt).toContain('DOI');
+    expect(prompt).toContain('PACS');
+    expect(prompt).toContain('目录');
+
+    // Role round-trips through hydrateAgentMarkdown
+    const agentMd = pkg.sourceMarkdown.replace('- I. Introduction (p. 1)', '- I. 引言 (p. 1)');
+    const hydrated = hydrateAgentMarkdown(agentMd, pkg.meta);
+    expect(hydrated.hydrated).toBe(true);
+    expect(hydrated.doc.blocks.find((b) => b.id === 'b6')?.role).toBe('toc');
+    expect(hydrated.doc.blocks.find((b) => b.id === 'b11')?.role).toBe('metadata');
+  });
 });

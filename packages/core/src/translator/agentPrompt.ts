@@ -27,9 +27,10 @@ export const DEFAULT_AGENT_PROMPT_TEMPLATE = `请帮我将以下学术论文的 
 1. 通读全文后翻译，结合上下文保持术语译法前后一致，忠实保留否定、限定条件、数值、单位和专名。
 2. 完整保留 LaTeX 公式（\`$...$\` / \`$$...$$\`）、变量、引用编号、代码、Markdown 表格与 \`<sup>\`/\`<sub>\` 上下标标签。
 3. **严格保留每块前独占一行的锚点注释**（如 \`<!-- zt:b6 -->\`）：不要合并、拆分、增删或重排任何块 ID。
-4. 带有 \`keep\` 标记的锚点（如 \`<!-- zt:b7 keep -->\`）为作者、单位、公式、代码或参考文献，请保留锚点并原样保留其内容（可去掉或保留 \`keep\` 标记）。
-5. **无需手写文末的 \`zt-meta:v1\` 元数据索引**——Zotero 插件在加载译文时会自动从本机配套索引补全物理页码与段落精准定位坐标。
-6. 完成后请确认目标文件已写入 \`{{outputPath}}\`。`;
+4. 带有 \`keep\` 标记的锚点（如 \`<!-- zt:b7 keep -->\`）为作者、**作者邮箱**、单位、**DOI、PACS numbers**、公式、代码或参考文献，请保留锚点并原样保留其内容与位置（不要翻译或挪动，可去掉或保留 \`keep\` 标记）。
+5. 遇到目录（Table of Contents）嵌套列表块时，请翻译目录条目标题，并严格保留 Markdown 列表缩进层级、章节编号及末尾统一页码（如 \`(p. 3)\`），使之与正文章节标题一致。
+6. **无需手写文末的 \`zt-meta:v1\` 元数据索引**——Zotero 插件在加载译文时会自动从本机配套索引补全物理页码与段落精准定位坐标。
+7. 完成后请确认目标文件已写入 \`{{outputPath}}\`。`;
 
 export interface AgentSourcePackage {
   sourceMarkdown: string;
@@ -106,6 +107,9 @@ export function buildAgentSourcePackage(
     }
     if (b.level !== undefined) {
       mb.level = b.level;
+    }
+    if (b.role) {
+      mb.role = b.role;
     }
     metaBlocks.push(mb);
   }
@@ -236,6 +240,7 @@ export function hydrateAgentMarkdown(
       type: mb.type ?? 'text',
       ...(mb.bbox ? { bbox: mb.bbox } : {}),
       ...(mb.level !== undefined ? { level: mb.level } : {}),
+      ...(mb.role ? { role: mb.role } : {}),
       src: mb.src ?? '',
       translated: translated !== undefined ? translated : (mb.src ?? ''),
     });

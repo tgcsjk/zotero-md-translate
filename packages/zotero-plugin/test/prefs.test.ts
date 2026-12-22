@@ -4,6 +4,7 @@ import {
   DEFAULT_LLM_TIMEOUT_SEC,
   MAX_LLM_TIMEOUT_SEC,
   MIN_LLM_TIMEOUT_SEC,
+  normalizeCopyMode,
   parseProviderProfiles,
   resolveEffectiveProvider,
   serializeProviderProfiles,
@@ -47,5 +48,14 @@ describe('plugin prefs helpers', () => {
     expect(parseProviderProfiles('{"unknown":{"apiKey":"x"},"openai":{"apiKey":"ok","extra":1}}')).toEqual({
       openai: { apiKey: 'ok' },
     });
+  });
+
+  it('normalizes copyMode safely defaulting to plain', () => {
+    expect(normalizeCopyMode(undefined)).toBe('plain');
+    expect(normalizeCopyMode('')).toBe('plain');
+    expect(normalizeCopyMode('plain')).toBe('plain');
+    expect(normalizeCopyMode('invalid')).toBe('plain');
+    expect(normalizeCopyMode('markdown')).toBe('markdown');
+    expect(normalizeCopyMode(' Markdown ')).toBe('markdown');
   });
 });

@@ -209,6 +209,7 @@ export class SplitPanelManager {
       onClose: () => this.callbacks.onClose(tabID),
       onToggleFollow: (enabled) => this.callbacks.onToggleFollow(tabID, enabled),
       onJumpToBlock: (target) => this.callbacks.onJumpToBlock(tabID, target),
+      getCopyMode: () => getPluginConfig().copyMode,
     };
     const view = new MarkdownPanelView(panelHost, viewCallbacks);
 

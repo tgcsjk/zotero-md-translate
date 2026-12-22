@@ -1,5 +1,6 @@
 import type { CoverPageDecision, PaperContext, SourceBlock } from '../types.js';
 import { detectCoverPages } from './coverPage.js';
+import { restructureDocumentBlocks } from './documentRestructure.js';
 
 const REFERENCES = /^(?:(?:\d+(?:\.\d+)*|[ivxlcdm]+)[.)]?\s+)?(?:references(?: cited)?|literature cited|works cited|bibliography|références(?: bibliographiques)?|bibliographie|referencias(?: bibliográficas)?|referências|literaturverzeichnis|参考文献|參考文獻|引用文献|参考资料)\s*[:：.]?$/i;
 const BODY_START = /^(?:(?:\d+|[ivxlcdm]+)[.)]?\s+)?(?:(?:abstract|summary|résumé|resumen|resumo|introduction|keywords?|background)(?=\s|[:：.—-]|$)|摘\s*要|关键词|引言|绪论|緒論|要旨)/i;
@@ -7,7 +8,7 @@ const BACK_SECTION = /^(?:appendi(?:x|ces)|supplement(?:ary)?(?: materials?)?|su
 const AFFILIATION = /(?:^|[^\p{L}])(?:universit(?:y|ies|ät|é|à|eit)|universidad(?:e)?|institut(?:e|o)?|department|school of|faculty of|laborator(?:y|ies|io)|hospital|college|academy of|research (?:cent(?:er|re)|institute)|centre for|centro de)(?!\p{L})|大学|大學|研究所|研究院|科学院|医院|醫院|学院|學院/iu;
 const CONTACT = /^[\\*†‡,\s]*(?:(?:e-?mail(?: address)?|correspond(?:ing author|ence)(?: to)?|通讯作者)\s*[:：]?\s*)?[\w.+%-]+@[\w.-]+\.\w+[.,;]?$/i;
 const FRONT_DATE = /^\(?(?:received|submitted|accepted|published(?: online)?|available online|收稿日期|接收日期)[ :：].{0,190}\d{4}\s*[).。]?\s*$/i;
-const IDENTIFIER = /^(?:(?:doi\s*[:：]?\s*|https?:\/\/(?:dx\.)?doi\.org\/)?10\.\d{4,9}\/\S+|(?:orcid\s*[:：]?\s*|https?:\/\/orcid\.org\/)?\d{4}-\d{4}-\d{4}-[\dX]{4})$/i;
+const IDENTIFIER = /^(?:(?:doi\s*[:：]?\s*|https?:\/\/(?:dx\.)?doi\.org\/)?10\.\d{4,9}\/\S+|(?:orcid\s*[:：]?\s*|https?:\/\/orcid\.org\/)?\d{4}-\d{4}-\d{4}-[\dX]{4}|pacs\s*(?:number(?:\(s\)|s)?|nos?\.?|codes?)?\s*[:：]?\s*\d{2}\.\d{2}\.[-+A-Za-z0-9]{1,4}.*)$/i;
 
 function marginKey(block: SourceBlock): string | undefined {
   const { bbox, src, type } = block;
@@ -91,7 +92,7 @@ function identifyPreserved(blocks: SourceBlock[], firstContentPage: number): Set
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     const text = b.src.trim();
-    if (b.role || b.type === 'equation' || b.type === 'code') {
+    if ((b.role && b.role !== 'toc') || b.type === 'equation' || b.type === 'code') {
       keep.add(b);
       continue;
     }
@@ -149,7 +150,9 @@ export function planTranslation(
   const firstContentPage = afterCover[0]?.page ?? 0;
 
   const running = filterNonContent ? runningBlocks(afterCover, firstContentPage) : new Set<SourceBlock>();
-  const visible = afterCover.filter((b) => !running.has(b));
+  const visible = filterNonContent
+    ? restructureDocumentBlocks(afterCover, { firstContentPage, runningBlocks: running }).blocks
+    : afterCover;
   const visibleFirstPage = visible[0]?.page ?? firstContentPage;
   const preserved = filterNonContent
     ? identifyPreserved(visible, visibleFirstPage)

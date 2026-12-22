@@ -1,8 +1,15 @@
 import katex from 'katex';
 import MarkdownIt from 'markdown-it';
-import type { PdfJumpTarget, TranslatedBlock, ZmtDocument } from '@zmt/core';
+import {
+  buildHeadingCandidates,
+  matchTocEntriesToHeadings,
+  type PdfJumpTarget,
+  type TranslatedBlock,
+  type ZmtDocument,
+} from '@zmt/core';
 import { writeTextToClipboard } from './clipboard';
 import { KATEX_FONTFACE_CSS, KATEX_RULES_CSS, PANEL_CSS } from './generatedStyles';
+import type { CopyMode } from './prefs';
 import { safeClearTimeout, safeSetTimeout } from './runtimeCompat';
 import { extractSelectionFormats, getSelectionRangeInContent } from './selectionCopy';
 
@@ -45,6 +52,91 @@ export interface PanelViewCallbacks {
   onClose(): void;
   onToggleFollow(enabled: boolean): void;
   onJumpToBlock(target: PdfJumpTarget): void;
+  getCopyMode?: () => CopyMode;
+}
+
+const TOC_HEADING_FALLBACK_RE = /^(?:#{1,6}\s+)?(?:table\s+of\s+contents|contents|目\s*录|目\s*錄)\s*[:：.]?$/i;
+
+const EXTERNAL_FOCUS_TAGS = new Set([
+  'input', 'textarea', 'select', 'iframe', 'browser',
+  'tree', 'richlistbox', 'textbox', 'search-textbox', 'xul:textbox', 'xul:search-textbox',
+]);
+
+export interface CopyKeyEventLike {
+  key?: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+}
+
+/**
+ * Recognizes plain `Ctrl+C` (Windows/Linux) or `Cmd+C` (macOS) without Shift/Alt/IME.
+ * Intentionally rejects `Ctrl+Shift+C` / `Cmd+Shift+C` so Zotero Quick Copy stays untouched.
+ */
+export function isCopyShortcutEvent(e: CopyKeyEventLike, isMac: boolean): boolean {
+  if (e.isComposing || e.altKey || e.shiftKey) return false;
+  const isMod = isMac
+    ? Boolean(e.metaKey) && !e.ctrlKey
+    : Boolean(e.ctrlKey) && !e.metaKey;
+  if (!isMod) return false;
+  const key = (e.key || '').toLowerCase();
+  const code = e.code || '';
+  return key === 'c' || code === 'KeyC';
+}
+
+function detectIsMac(doc?: Document): boolean {
+  try {
+    const nav = doc?.defaultView?.navigator ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+    const plat = `${nav?.platform || ''} ${nav?.userAgent || ''}`;
+    return /mac|darwin/i.test(plat);
+  } catch {
+    return false;
+  }
+}
+
+function isEditableOrExternalElement(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  const tag = (el.tagName || '').toLowerCase();
+  if (EXTERNAL_FOCUS_TAGS.has(tag)) return true;
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce !== null && ce.toLowerCase() !== 'false') return true;
+  }
+  return Boolean((el as HTMLElement).isContentEditable);
+}
+
+/**
+ * Identifies indices of in-document TOC list blocks:
+ * - Primary: `block.role === 'toc'`
+ * - Fallback: `list` block immediately following a `Contents`/`Table of Contents`/`目录` heading
+ *   (supports legacy or manually edited `.zh.md` files).
+ */
+export function detectTocBlockIndices(
+  blocks: Array<Pick<TranslatedBlock, 'role' | 'type' | 'src' | 'translated'>>
+): Set<number> {
+  const result = new Set<number>();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.role === 'toc') {
+      result.add(i);
+      continue;
+    }
+    if (b.type === 'heading' || TOC_HEADING_FALLBACK_RE.test((b.translated || b.src || '').trim())) {
+      const headingText = (b.translated || b.src || '').trim();
+      const srcText = (b.src || '').trim();
+      if (TOC_HEADING_FALLBACK_RE.test(headingText) || TOC_HEADING_FALLBACK_RE.test(srcText)) {
+        let j = i + 1;
+        while (j < blocks.length && blocks[j].type === 'list') {
+          result.add(j);
+          j++;
+        }
+      }
+    }
+  }
+  return result;
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -297,6 +389,7 @@ export class MarkdownPanelView {
   private readonly cleanupContextListeners: Array<() => void> = [];
 
   private pendingCopyRange: Range | null = null;
+  private lastShortcutCopyAt = 0;
   private noticeTimer: unknown = null;
   private activeStage: StepStage = 'prepare';
   private lastErrorText = '';
@@ -462,6 +555,7 @@ export class MarkdownPanelView {
     this.tocEl.appendChild(this.tocListEl);
 
     this.contentEl = this.el('main', 'zmt-content');
+    this.contentEl.tabIndex = -1;
     this.renderEmptyState();
 
     body.append(this.tocEl, this.contentEl);
@@ -486,6 +580,7 @@ export class MarkdownPanelView {
     this.rootEl.appendChild(this.contextMenuEl);
 
     this.attachContextMenuHandlers();
+    this.attachCopyShortcutHandlers();
 
     // Wire events
     tocBtn.addEventListener('click', () => {
@@ -926,6 +1021,173 @@ export class MarkdownPanelView {
     this.renderBlocks(blocks, true);
   }
 
+  private isContentVisible(): boolean {
+    if (!this.hostEl.isConnected) return false;
+    if (typeof this.hostEl.getBoundingClientRect === 'function') {
+      const rect = this.hostEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  }
+
+  private hasEditableOrExternalFocus(eventTarget?: EventTarget | null): boolean {
+    const shadowActive = (this.shadow as ShadowRoot & { activeElement?: Element | null }).activeElement ?? null;
+    if (shadowActive && !this.contentEl.contains(shadowActive) && shadowActive !== this.contentEl) {
+      return true;
+    }
+    const docActive = this.ownerDoc.activeElement;
+    if (docActive && docActive !== this.hostEl && docActive !== this.ownerDoc.body && docActive !== this.ownerDoc.documentElement) {
+      if (isEditableOrExternalElement(docActive)) return true;
+    }
+    if (eventTarget && (eventTarget as Node).nodeType === 1) {
+      const el = eventTarget as Element;
+      if (el !== this.hostEl && isEditableOrExternalElement(el)) return true;
+    }
+    return false;
+  }
+
+  private attachCopyShortcutHandlers(): void {
+    const isMac = detectIsMac(this.ownerDoc);
+
+    const resolveCopySelection = (eventTarget?: EventTarget | null): { text: string; mode: CopyMode } | null => {
+      if (!this.isContentVisible()) return null;
+      if (this.hasEditableOrExternalFocus(eventTarget)) return null;
+      const range = getSelectionRangeInContent(this.shadow, this.ownerDoc, this.contentEl);
+      if (!range) return null;
+      const mode: CopyMode = this.callbacks.getCopyMode?.() ?? 'plain';
+      const { plainText, markdown } = extractSelectionFormats(range, this.contentEl, this.blockSources);
+      const text = mode === 'markdown' ? markdown : plainText;
+      if (!text) return null;
+      return { text, mode };
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!isCopyShortcutEvent(e, isMac)) return;
+      const now = Date.now();
+      if (now - this.lastShortcutCopyAt < 80) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      const res = resolveCopySelection(e.target);
+      if (!res) return;
+      this.lastShortcutCopyAt = now;
+      e.preventDefault();
+      e.stopPropagation();
+      const label = res.mode === 'markdown' ? '已复制 MD 格式' : '已复制文字格式';
+      this.writeClipboardText(res.text, () => this.showNotice(`${label}（${res.text.length} 字符）`));
+    };
+
+    const onCopyEvent = (e: ClipboardEvent) => {
+      const now = Date.now();
+      if (now - this.lastShortcutCopyAt < 80) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      const res = resolveCopySelection(e.target);
+      if (!res) return;
+      this.lastShortcutCopyAt = now;
+      e.preventDefault();
+      e.stopPropagation();
+      const label = res.mode === 'markdown' ? '已复制 MD 格式' : '已复制文字格式';
+      if (e.clipboardData && typeof e.clipboardData.setData === 'function') {
+        try {
+          e.clipboardData.setData('text/plain', res.text);
+          this.showNotice(`${label}（${res.text.length} 字符）`);
+          return;
+        } catch {
+          // fall through to writeTextToClipboard
+        }
+      }
+      this.writeClipboardText(res.text, () => this.showNotice(`${label}（${res.text.length} 字符）`));
+    };
+
+    this.shadow.addEventListener('keydown', onKeyDown as EventListener, true);
+    this.ownerDoc.addEventListener('keydown', onKeyDown, true);
+    this.shadow.addEventListener('copy', onCopyEvent as EventListener, true);
+    this.contentEl.addEventListener('copy', onCopyEvent as EventListener, true);
+
+    this.cleanupContextListeners.push(() => {
+      this.shadow.removeEventListener('keydown', onKeyDown as EventListener, true);
+      this.ownerDoc.removeEventListener('keydown', onKeyDown, true);
+      this.shadow.removeEventListener('copy', onCopyEvent as EventListener, true);
+      this.contentEl.removeEventListener('copy', onCopyEvent as EventListener, true);
+    });
+  }
+
+  private getOwnLiLabelText(li: Element): string {
+    const parts: string[] = [];
+    for (const child of Array.from(li.childNodes)) {
+      if (child.nodeType === 1) {
+        const t = ((child as Element).tagName || '').toLowerCase();
+        if (t === 'ul' || t === 'ol') break;
+      }
+      parts.push(child.textContent ?? '');
+    }
+    return parts.join('').replace(/\s+/g, ' ').trim();
+  }
+
+  private collectTocListItems(article: Element): Array<{ li: Element; text: string; depth: number }> {
+    const items: Array<{ li: Element; text: string; depth: number }> = [];
+    const walk = (node: Element, depth: number) => {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType !== 1) continue;
+        const el = child as Element;
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag === 'ul' || tag === 'ol') {
+          walk(el, depth + 1);
+        } else if (tag === 'li') {
+          const text = this.getOwnLiLabelText(el);
+          if (text) items.push({ li: el, text, depth: Math.max(0, depth - 1) });
+          walk(el, depth);
+        }
+      }
+    };
+    walk(article, 0);
+    return items;
+  }
+
+  private wrapTocLiWithJumpLink(li: Element, targetBlockId: string, targetTitle: string): void {
+    const nodesToWrap: Node[] = [];
+    for (const child of Array.from(li.childNodes)) {
+      if (child.nodeType === 1) {
+        const t = ((child as Element).tagName || '').toLowerCase();
+        if (t === 'ul' || t === 'ol') break;
+      }
+      nodesToWrap.push(child);
+    }
+    if (nodesToWrap.length === 0) return;
+
+    const linkSpan = this.el('span', 'zmt-toc-entry-link');
+    linkSpan.setAttribute('role', 'link');
+    linkSpan.setAttribute('tabindex', '0');
+    linkSpan.setAttribute('data-zmt-toc-target-block', targetBlockId);
+    linkSpan.title = `跳转到正文章节：${targetTitle}`;
+
+    const firstNode = nodesToWrap[0];
+    li.insertBefore(linkSpan, firstNode);
+    for (const n of nodesToWrap) {
+      linkSpan.appendChild(n);
+    }
+
+    const triggerJump = (e: Event) => {
+      // Allow users to drag-select text inside TOC entries without triggering a jump
+      const activeRange = getSelectionRangeInContent(this.shadow, this.ownerDoc, this.contentEl);
+      if (activeRange && !activeRange.collapsed) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.highlightBlock(targetBlockId);
+    };
+
+    linkSpan.addEventListener('click', triggerJump);
+    linkSpan.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        triggerJump(e);
+      }
+    });
+  }
+
   private renderBlocks(blocks: TranslatedBlock[], isPartial: boolean): void {
     if (blocks.length === 0) {
       if (!isPartial) this.renderEmptyState();
@@ -936,11 +1198,20 @@ export class MarkdownPanelView {
     this.blockSources.clear();
     const frag = this.ownerDoc.createDocumentFragment();
     const tocFrag = this.ownerDoc.createDocumentFragment();
+    const tocIndices = detectTocBlockIndices(blocks);
+    const tocArticles: Element[] = [];
+    let lastTocIdx = -1;
     let headingCount = 0;
     let plainCount = 0;
 
-    for (const block of blocks) {
-      const article = this.el('article', `zmt-block zmt-block-${block.type}`);
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const block = blocks[bi];
+      const isTocBlock = tocIndices.has(bi);
+      if (isTocBlock && bi > lastTocIdx) lastTocIdx = bi;
+      const article = this.el(
+        'article',
+        `zmt-block zmt-block-${block.type}${isTocBlock ? ' zmt-block-toc' : ''}`
+      );
       article.dataset.blockId = block.id;
       article.dataset.page = String(block.page);
 
@@ -959,6 +1230,7 @@ export class MarkdownPanelView {
             : text;
         this.blockSources.set(block.id, mdSource);
         if (!this.blockRenderer.render(article, mdSource)) plainCount++;
+        if (isTocBlock) tocArticles.push(article);
       }
 
       const pagePill = this.btn(`P.${block.page + 1}`, 'zmt-page-pill', `定位到原 PDF 第 ${block.page + 1} 页对应段落`);
@@ -993,6 +1265,24 @@ export class MarkdownPanelView {
           });
         });
         tocFrag.appendChild(itemBtn);
+      }
+    }
+
+    // Wire in-document TOC entries to scroll/highlight right-side body headings (never PDF jump)
+    if (tocArticles.length > 0 && lastTocIdx >= 0) {
+      const candidates = buildHeadingCandidates(blocks, lastTocIdx + 1);
+      if (candidates.length > 0) {
+        const allItems = tocArticles.flatMap((art) => this.collectTocListItems(art));
+        const targets = matchTocEntriesToHeadings(
+          allItems.map((it) => ({ text: it.text, depth: it.depth })),
+          candidates
+        );
+        const titleById = new Map(candidates.map((c) => [c.blockId, c.rawText]));
+        for (let i = 0; i < allItems.length; i++) {
+          const targetId = targets[i];
+          if (!targetId) continue;
+          this.wrapTocLiWithJumpLink(allItems[i].li, targetId, titleById.get(targetId) || allItems[i].text);
+        }
       }
     }
 

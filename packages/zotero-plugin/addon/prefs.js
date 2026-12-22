@@ -18,6 +18,7 @@ pref("extensions.zotero.zmt.agentPromptTemplate", "");
 pref("extensions.zotero.zmt.filterNonContent", true);
 pref("extensions.zotero.zmt.filterCoverPage", true);
 pref("extensions.zotero.zmt.autoFollowSelection", true);
+pref("extensions.zotero.zmt.copyMode", "plain");
 pref("extensions.zotero.zmt.splitRatio", "0.46");
 pref("extensions.zotero.zmt.enableLocalApi", true);
 pref("extensions.zotero.zmt.localApiToken", "");

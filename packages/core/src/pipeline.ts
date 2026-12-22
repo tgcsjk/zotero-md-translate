@@ -48,6 +48,7 @@ export async function translatePdfToZmtDocument(options: TranslatePdfOptions): P
       type: b.type,
       ...(b.bbox ? { bbox: b.bbox } : {}),
       ...(b.level !== undefined ? { level: b.level } : {}),
+      ...(b.role ? { role: b.role } : {}),
       src: b.src,
     })),
   };
@@ -75,6 +76,7 @@ export function assembleZmtFromTranslatedBlocks(
       type: b.type,
       ...(b.bbox ? { bbox: b.bbox } : {}),
       ...(b.level !== undefined ? { level: b.level } : {}),
+      ...(b.role ? { role: b.role } : {}),
       src: b.src,
     })),
   };

@@ -10,6 +10,7 @@ export const PREF_PREFIX = 'extensions.zotero.zmt.';
 
 export type ParserProvider = 'mineru' | 'pdfjs';
 export type MinerUDownloadMode = 'ask' | 'auto' | 'zotero';
+export type CopyMode = 'plain' | 'markdown';
 
 export const MIN_LLM_TIMEOUT_SEC = 15;
 export const MAX_LLM_TIMEOUT_SEC = 1800;
@@ -43,6 +44,7 @@ export interface PluginConfig {
   filterNonContent: boolean;
   filterCoverPage: boolean;
   autoFollowSelection: boolean;
+  copyMode: CopyMode;
   splitRatio: number;
   enableLocalApi: boolean;
   localApiToken: string;
@@ -69,12 +71,17 @@ export const PREF_DEFAULTS = {
   filterNonContent: true,
   filterCoverPage: true,
   autoFollowSelection: true,
+  copyMode: 'plain',
   splitRatio: '0.46',
   enableLocalApi: true,
   localApiToken: '',
 } as const;
 
 export type PrefKey = keyof typeof PREF_DEFAULTS;
+
+export function normalizeCopyMode(raw: unknown): CopyMode {
+  return String(raw ?? '').trim().toLowerCase() === 'markdown' ? 'markdown' : 'plain';
+}
 
 export function clampTimeoutSec(raw: unknown): number {
   const num = Number(String(raw ?? '').trim());
@@ -190,6 +197,7 @@ export function getPluginConfig(): PluginConfig {
     filterNonContent: Boolean(getPref<boolean>('filterNonContent', PREF_DEFAULTS.filterNonContent)),
     filterCoverPage: Boolean(getPref<boolean>('filterCoverPage', PREF_DEFAULTS.filterCoverPage)),
     autoFollowSelection: Boolean(getPref<boolean>('autoFollowSelection', PREF_DEFAULTS.autoFollowSelection)),
+    copyMode: normalizeCopyMode(getPref<string>('copyMode', PREF_DEFAULTS.copyMode)),
     splitRatio,
     enableLocalApi: Boolean(getPref<boolean>('enableLocalApi', PREF_DEFAULTS.enableLocalApi)),
     localApiToken: String(getPref<string>('localApiToken', PREF_DEFAULTS.localApiToken)).trim(),

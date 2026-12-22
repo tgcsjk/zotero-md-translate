@@ -6,7 +6,7 @@ import type {
   ZmtMetaBlock,
 } from '../types.js';
 
-const MAX_SRC_LEN = 1600;
+const MAX_SRC_LEN = 2400;
 const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)((?:\s+(?:p=?\d+|keep))*)\s*-->\s*$/gm;
 const META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)\r?\n?\s*-->\s*$/;
 
@@ -57,6 +57,9 @@ export function serializeZmtMarkdown(
     }
     if (b.level !== undefined) {
       metaBlock.level = b.level;
+    }
+    if (b.role) {
+      metaBlock.role = b.role;
     }
     return metaBlock;
   });
@@ -295,6 +298,7 @@ export function parseZmtMarkdown(markdown: string): ZmtDocument {
       type: mb.type ?? 'text',
       ...(mb.bbox ? { bbox: mb.bbox } : {}),
       ...(mb.level !== undefined ? { level: mb.level } : {}),
+      ...(mb.role ? { role: mb.role } : {}),
       src: mb.src ?? '',
       translated,
     });

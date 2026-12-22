@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OpenAITranslator, type SourceBlock, type TranslatedBlock } from '@zmt/core';
-import { MarkdownBlockRenderer } from '../src/markdownPanelView';
+import {
+  detectTocBlockIndices,
+  isCopyShortcutEvent,
+  MarkdownBlockRenderer,
+} from '../src/markdownPanelView';
 import { SplitPanelManager, type SplitPanelCallbacks } from '../src/splitPanelManager';
 
 function makeXhtmlHost() {
@@ -99,5 +103,40 @@ describe('Zotero XHTML panel', () => {
     fetchImpl.mockResolvedValueOnce(new Response('Invalid API key', { status: 401 }));
     await expect(translate()).rejects.toThrow(/401/);
     expect(view.showPartialBlocks).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('copy shortcut detection and in-document TOC detection', () => {
+  it('recognizes Ctrl+C on Windows/Linux and Cmd+C on macOS while passing through Shift/Alt/IME combos', () => {
+    // Windows / Linux
+    expect(isCopyShortcutEvent({ key: 'c', ctrlKey: true }, false)).toBe(true);
+    expect(isCopyShortcutEvent({ key: 'C', ctrlKey: true }, false)).toBe(true);
+    expect(isCopyShortcutEvent({ code: 'KeyC', key: 'с', ctrlKey: true }, false)).toBe(true);
+    expect(isCopyShortcutEvent({ key: 'c', metaKey: true }, false)).toBe(false);
+    // Reject Ctrl+Shift+C (Zotero Quick Copy) and Ctrl+Alt+C and IME composition
+    expect(isCopyShortcutEvent({ key: 'C', ctrlKey: true, shiftKey: true }, false)).toBe(false);
+    expect(isCopyShortcutEvent({ key: 'c', ctrlKey: true, altKey: true }, false)).toBe(false);
+    expect(isCopyShortcutEvent({ key: 'c', ctrlKey: true, isComposing: true }, false)).toBe(false);
+
+    // macOS
+    expect(isCopyShortcutEvent({ key: 'c', metaKey: true }, true)).toBe(true);
+    expect(isCopyShortcutEvent({ key: 'c', ctrlKey: true }, true)).toBe(false);
+    expect(isCopyShortcutEvent({ key: 'c', metaKey: true, shiftKey: true }, true)).toBe(false);
+  });
+
+  it('detects TOC blocks by role=toc and by Contents heading fallback', () => {
+    const withRole = [
+      { role: undefined, type: 'heading' as const, src: '目录', translated: '目录' },
+      { role: 'toc' as const, type: 'list' as const, src: '- 1. Intro (p. 1)', translated: '- 1. 引言 (p. 1)' },
+      { role: undefined, type: 'heading' as const, src: '1. Intro', translated: '1. 引言' },
+    ];
+    expect([...detectTocBlockIndices(withRole)]).toEqual([1]);
+
+    const legacy = [
+      { role: undefined, type: 'heading' as const, src: 'Contents', translated: 'Contents' },
+      { role: undefined, type: 'list' as const, src: '- I. Intro', translated: '- I. 引言' },
+      { role: undefined, type: 'heading' as const, src: 'I. Intro', translated: 'I. 引言' },
+    ];
+    expect([...detectTocBlockIndices(legacy)]).toEqual([1]);
   });
 });

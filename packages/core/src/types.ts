@@ -22,7 +22,7 @@ export interface SourceBlock {
   src: string;
   level?: number; // heading level 1..6 when type === 'heading'
   /** Optional parser hint for planning translation. Never used as a replacement for the anchor ID. */
-  role?: 'running' | 'author' | 'affiliation' | 'reference' | 'metadata';
+  role?: 'running' | 'author' | 'affiliation' | 'reference' | 'metadata' | 'toc';
 }
 
 export interface TranslatedBlock extends SourceBlock {
@@ -36,6 +36,7 @@ export interface ZmtMetaBlock {
   bbox?: BBox;
   src: string;
   level?: number;
+  role?: SourceBlock['role'];
 }
 
 export interface ZmtDocumentMeta {

@@ -191,6 +191,14 @@
         在左侧 PDF 中划选段落后自动定位到右侧 Markdown 译文
       </html:label>
       <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center;">
+        <html:label for="zmt-copy-mode">Ctrl+C 复制模式</html:label>
+        <html:select id="zmt-copy-mode" data-zmt-key="copyMode" style="padding: 4px 6px;">
+          <html:option value="plain">纯文字格式（默认：干净纯文本，公式转为可读符号）</html:option>
+          <html:option value="markdown">Markdown 格式（保留 Markdown 语法与 LaTeX 公式）</html:option>
+        </html:select>
+        <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
+          仅在右侧 Markdown 预览区选中文字并按 Ctrl+C（macOS 为 Cmd+C）时生效，不影响 Zotero 其他界面与输入框，也不拦截 Ctrl+Shift+C 快速引用。
+        </html:div>
         <html:label for="zmt-split-ratio">默认右侧面板宽度比例</html:label>
         <html:input id="zmt-split-ratio" type="text" data-zmt-key="splitRatio" placeholder="0.46" style="width: 120px; padding: 4px 6px;" />
       </html:div>

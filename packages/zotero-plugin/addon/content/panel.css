@@ -646,6 +646,10 @@
   padding: 16px 20px 64px;
 }
 
+.zmt-content:focus {
+  outline: none;
+}
+
 .zmt-empty {
   max-width: 380px;
   margin: 40px auto;
@@ -870,6 +874,51 @@
   color: var(--zmt-muted);
   border-left: 2px solid var(--zmt-border);
   padding-left: 10px;
+}
+
+/* In-document Table of Contents (click-to-jump inside right MD panel) */
+.zmt-block-toc {
+  background: var(--zmt-surface);
+  border: 1px solid var(--zmt-border);
+  border-left: 3px solid var(--zmt-accent);
+  border-radius: 8px;
+  padding: 10px 14px 10px 12px;
+}
+
+.zmt-block-toc ul {
+  list-style: none;
+  margin: 4px 0;
+  padding-left: 0;
+}
+
+.zmt-block-toc ul ul {
+  margin: 2px 0 4px 10px;
+  padding-left: 12px;
+  border-left: 1px dashed var(--zmt-border);
+}
+
+.zmt-block-toc li {
+  margin: 3px 0;
+  line-height: 1.5;
+  font-size: 13px;
+}
+
+.zmt-toc-entry-link {
+  color: var(--zmt-text);
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin-left: -4px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+  text-decoration: none;
+}
+
+.zmt-toc-entry-link:hover,
+.zmt-toc-entry-link:focus-visible {
+  background: var(--zmt-accent-soft);
+  color: var(--zmt-accent);
+  text-decoration: underline;
+  outline: none;
 }
 
 /* Custom Context Menu (Dual-Format Copy) */
