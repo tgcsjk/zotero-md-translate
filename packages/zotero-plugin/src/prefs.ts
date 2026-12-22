@@ -1,7 +1,27 @@
+import {
+  inferProviderFromBaseUrl,
+  isLlmProviderId,
+  isReasoningEffort,
+  type LlmProviderId,
+  type ReasoningEffort,
+} from '@zmt/core';
+
 export const PREF_PREFIX = 'extensions.zotero.zmt.';
 
 export type ParserProvider = 'mineru' | 'pdfjs';
 export type MinerUDownloadMode = 'ask' | 'auto' | 'zotero';
+
+export const MIN_LLM_TIMEOUT_SEC = 15;
+export const MAX_LLM_TIMEOUT_SEC = 1800;
+export const DEFAULT_LLM_TIMEOUT_SEC = 120;
+
+export interface LlmProviderProfile {
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+export type LlmProviderProfileMap = Partial<Record<LlmProviderId, LlmProviderProfile>>;
 
 export interface PluginConfig {
   parserProvider: ParserProvider;
@@ -10,13 +30,18 @@ export interface PluginConfig {
   mineruModelVersion: string;
   mineruDownloadMode: MinerUDownloadMode;
   cacheMinerU: boolean;
+  llmProvider: LlmProviderId;
   llmBaseUrl: string;
   llmApiKey: string;
   llmModel: string;
+  reasoningEffort: ReasoningEffort;
+  llmTimeoutSec: number;
   targetLang: string;
   translationMode: 'auto' | 'small';
   translationPrompt: string;
+  agentPromptTemplate: string;
   filterNonContent: boolean;
+  filterCoverPage: boolean;
   autoFollowSelection: boolean;
   splitRatio: number;
   enableLocalApi: boolean;
@@ -30,13 +55,19 @@ export const PREF_DEFAULTS = {
   mineruModelVersion: 'vlm',
   mineruDownloadMode: 'ask',
   cacheMinerU: true,
+  llmProvider: '',
+  llmProviderProfiles: '{}',
   llmBaseUrl: 'https://api.openai.com/v1',
   llmApiKey: '',
   llmModel: 'gpt-4o-mini',
+  reasoningEffort: 'minimal',
+  llmTimeoutSec: String(DEFAULT_LLM_TIMEOUT_SEC),
   targetLang: 'zh-CN',
   translationMode: 'auto',
   translationPrompt: '',
+  agentPromptTemplate: '',
   filterNonContent: true,
+  filterCoverPage: true,
   autoFollowSelection: true,
   splitRatio: '0.46',
   enableLocalApi: true,
@@ -44,6 +75,52 @@ export const PREF_DEFAULTS = {
 } as const;
 
 export type PrefKey = keyof typeof PREF_DEFAULTS;
+
+export function clampTimeoutSec(raw: unknown): number {
+  const num = Number(String(raw ?? '').trim());
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_LLM_TIMEOUT_SEC;
+  return Math.min(MAX_LLM_TIMEOUT_SEC, Math.max(MIN_LLM_TIMEOUT_SEC, Math.round(num)));
+}
+
+export function resolveEffectiveProvider(savedProvider: unknown, baseUrl: string): LlmProviderId {
+  if (isLlmProviderId(savedProvider)) return savedProvider;
+  return inferProviderFromBaseUrl(baseUrl);
+}
+
+export function parseProviderProfiles(raw: unknown): LlmProviderProfileMap {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: LlmProviderProfileMap = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!isLlmProviderId(key)) continue;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const entry = value as Record<string, unknown>;
+      const profile: LlmProviderProfile = {};
+      if (typeof entry.baseUrl === 'string') profile.baseUrl = entry.baseUrl;
+      if (typeof entry.apiKey === 'string') profile.apiKey = entry.apiKey;
+      if (typeof entry.model === 'string') profile.model = entry.model;
+      out[key] = profile;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function serializeProviderProfiles(profiles: LlmProviderProfileMap): string {
+  const cleaned: LlmProviderProfileMap = {};
+  for (const [key, value] of Object.entries(profiles)) {
+    if (!isLlmProviderId(key) || !value) continue;
+    cleaned[key] = {
+      ...(typeof value.baseUrl === 'string' ? { baseUrl: value.baseUrl } : {}),
+      ...(typeof value.apiKey === 'string' ? { apiKey: value.apiKey } : {}),
+      ...(typeof value.model === 'string' ? { model: value.model } : {}),
+    };
+  }
+  return JSON.stringify(cleaned);
+}
 
 export function getPref<T>(key: string, fallback: T): T {
   try {
@@ -71,6 +148,14 @@ export function setPref(key: string, value: unknown): void {
   }
 }
 
+export function getProviderProfiles(): LlmProviderProfileMap {
+  return parseProviderProfiles(getPref<string>('llmProviderProfiles', PREF_DEFAULTS.llmProviderProfiles));
+}
+
+export function saveProviderProfiles(profiles: LlmProviderProfileMap): void {
+  setPref('llmProviderProfiles', serializeProviderProfiles(profiles));
+}
+
 export function getPluginConfig(): PluginConfig {
   const rawRatio = Number(getPref<string | number>('splitRatio', PREF_DEFAULTS.splitRatio));
   const splitRatio = Number.isFinite(rawRatio) ? Math.min(0.75, Math.max(0.22, rawRatio)) : 0.46;
@@ -78,6 +163,12 @@ export function getPluginConfig(): PluginConfig {
   const downloadMode = getPref<string>('mineruDownloadMode', PREF_DEFAULTS.mineruDownloadMode);
   const rawTargetLang = String(getPref<string>('targetLang', PREF_DEFAULTS.targetLang)).trim();
   const targetLang = !rawTargetLang || rawTargetLang.toLowerCase() === 'zh-cn' ? '简体中文' : rawTargetLang;
+  const llmBaseUrl = String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim() || PREF_DEFAULTS.llmBaseUrl;
+  const rawLlmProvider = getPref<string>('llmProvider', PREF_DEFAULTS.llmProvider);
+  const llmProvider = resolveEffectiveProvider(rawLlmProvider, llmBaseUrl);
+  const rawReasoning = getPref<string>('reasoningEffort', PREF_DEFAULTS.reasoningEffort);
+  const reasoningEffort: ReasoningEffort = isReasoningEffort(rawReasoning) ? rawReasoning : 'minimal';
+  const llmTimeoutSec = clampTimeoutSec(getPref<string | number>('llmTimeoutSec', PREF_DEFAULTS.llmTimeoutSec));
 
   return {
     parserProvider: provider === 'pdfjs' ? 'pdfjs' : 'mineru',
@@ -86,13 +177,18 @@ export function getPluginConfig(): PluginConfig {
     mineruModelVersion: String(getPref<string>('mineruModelVersion', PREF_DEFAULTS.mineruModelVersion)).trim() || PREF_DEFAULTS.mineruModelVersion,
     mineruDownloadMode: downloadMode === 'auto' || downloadMode === 'zotero' ? downloadMode : 'ask',
     cacheMinerU: Boolean(getPref<boolean>('cacheMinerU', PREF_DEFAULTS.cacheMinerU)),
-    llmBaseUrl: String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim() || PREF_DEFAULTS.llmBaseUrl,
+    llmProvider,
+    llmBaseUrl,
     llmApiKey: String(getPref<string>('llmApiKey', PREF_DEFAULTS.llmApiKey)).trim(),
     llmModel: String(getPref<string>('llmModel', PREF_DEFAULTS.llmModel)).trim() || PREF_DEFAULTS.llmModel,
+    reasoningEffort,
+    llmTimeoutSec,
     targetLang,
     translationMode: getPref<string>('translationMode', PREF_DEFAULTS.translationMode) === 'small' ? 'small' : 'auto',
     translationPrompt: String(getPref<string>('translationPrompt', PREF_DEFAULTS.translationPrompt)).trim(),
+    agentPromptTemplate: String(getPref<string>('agentPromptTemplate', PREF_DEFAULTS.agentPromptTemplate)).trim(),
     filterNonContent: Boolean(getPref<boolean>('filterNonContent', PREF_DEFAULTS.filterNonContent)),
+    filterCoverPage: Boolean(getPref<boolean>('filterCoverPage', PREF_DEFAULTS.filterCoverPage)),
     autoFollowSelection: Boolean(getPref<boolean>('autoFollowSelection', PREF_DEFAULTS.autoFollowSelection)),
     splitRatio,
     enableLocalApi: Boolean(getPref<boolean>('enableLocalApi', PREF_DEFAULTS.enableLocalApi)),

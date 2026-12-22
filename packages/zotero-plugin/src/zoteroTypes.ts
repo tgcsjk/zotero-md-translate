@@ -28,8 +28,31 @@ export interface ZoteroItemLike {
 export interface PdfPageLike {
   wrappedJSObject?: PdfPageLike;
   view?: number[];
-  getViewport(params: { scale: number }): { width: number; height: number };
+  getViewport(params: { scale: number }): {
+    width: number;
+    height: number;
+    viewBox?: number[];
+    convertToViewportRectangle?(rect: number[]): number[];
+  };
   getTextContent(): Promise<{ items: Array<Record<string, unknown>> }>;
+}
+
+export interface PdfPageViewLike {
+  div?: HTMLElement;
+  viewport?: {
+    width: number;
+    height: number;
+    viewBox?: number[];
+    convertToViewportRectangle?(rect: number[]): number[];
+  };
+  pdfPage?: PdfPageLike;
+}
+
+export interface PdfViewerLike {
+  container?: HTMLElement;
+  pdfDocument?: PdfDocumentLike;
+  getPageView?(pageIndex: number): PdfPageViewLike | undefined;
+  currentPageNumber?: number;
 }
 
 export interface PdfDocumentLike {
@@ -85,6 +108,16 @@ export interface ZoteroGlobal {
   getMainWindow(): Window | undefined;
   getTempDirectory(): { path: string };
   launchFile(path: string): void;
+  DataDirectory?: {
+    dir?: string;
+  };
+  File?: {
+    pathToFile(path: string): {
+      exists(): boolean;
+      reveal?(): void;
+      launch?(): void;
+    };
+  };
   Prefs: {
     get(pref: string, global?: boolean): unknown;
     set(pref: string, value: unknown, global?: boolean): void;
@@ -210,6 +243,7 @@ declare global {
     writeUTF8(path: string, data: string, options?: { tmpPath?: string }): Promise<number>;
     getChildren(path: string): Promise<string[]>;
     exists(path: string): Promise<boolean>;
+    stat?(path: string): Promise<{ lastModified?: number; size?: number; type?: string }>;
     remove(path: string, options?: { ignoreAbsent?: boolean }): Promise<void>;
     makeDirectory(path: string, options?: { ignoreExisting?: boolean; createAncestors?: boolean }): Promise<void>;
   };

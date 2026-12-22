@@ -62,6 +62,38 @@
     <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">翻译模型设置（OpenAI 兼容 API）</html:h2></label>
 
     <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; padding: 6px 4px;">
+      <html:label for="zmt-llm-provider">厂商预设</html:label>
+      <html:select id="zmt-llm-provider" data-zmt-key="llmProvider" style="padding: 4px 6px;">
+        <html:optgroup label="国际主流厂商">
+          <html:option value="openai">OpenAI</html:option>
+          <html:option value="gemini">Google Gemini</html:option>
+          <html:option value="anthropic">Anthropic Claude</html:option>
+          <html:option value="openrouter">OpenRouter</html:option>
+          <html:option value="xai">xAI Grok</html:option>
+          <html:option value="groq">Groq</html:option>
+        </html:optgroup>
+        <html:optgroup label="国内主流厂商">
+          <html:option value="deepseek">DeepSeek</html:option>
+          <html:option value="dashscope">阿里云百炼（通义千问）</html:option>
+          <html:option value="volcengine">火山引擎方舟（豆包）</html:option>
+          <html:option value="zhipu">智谱 AI（GLM）</html:option>
+          <html:option value="moonshot">月之暗面（Kimi）</html:option>
+          <html:option value="siliconflow">硅基流动（SiliconFlow）</html:option>
+          <html:option value="minimax">MiniMax</html:option>
+        </html:optgroup>
+        <html:optgroup label="本地服务（免 API Key）">
+          <html:option value="ollama">Ollama（本地）</html:option>
+          <html:option value="lmstudio">LM Studio（本地）</html:option>
+          <html:option value="local-openai">vLLM / llama.cpp（本地）</html:option>
+        </html:optgroup>
+        <html:optgroup label="其他">
+          <html:option value="custom">自定义（Custom OpenAI 兼容）</html:option>
+        </html:optgroup>
+      </html:select>
+      <html:div id="zmt-llm-provider-hint" style="grid-column: 2; font-size: 12px; opacity: 0.8;">
+        各厂商的 Base URL、API Key 与模型名称会按厂商独立保存在本机，切换时自动恢复。
+      </html:div>
+
       <html:label for="zmt-llm-base-url">API Base URL</html:label>
       <html:input id="zmt-llm-base-url" type="text" data-zmt-key="llmBaseUrl" placeholder="https://api.openai.com/v1 或 https://api.deepseek.com/v1" style="padding: 4px 6px;" />
 
@@ -70,6 +102,24 @@
 
       <html:label for="zmt-llm-model">模型名称</html:label>
       <html:input id="zmt-llm-model" type="text" data-zmt-key="llmModel" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash" style="padding: 4px 6px;" />
+
+      <html:label for="zmt-reasoning-effort">思考强度</html:label>
+      <html:select id="zmt-reasoning-effort" data-zmt-key="reasoningEffort" style="padding: 4px 6px;">
+        <html:option value="minimal">最小（默认，关闭或最低思考，速度最快）</html:option>
+        <html:option value="low">低（轻度思考）</html:option>
+        <html:option value="medium">中（均衡思考）</html:option>
+        <html:option value="high">高（深度思考）</html:option>
+        <html:option value="auto">自动（不传思考参数，跟随模型默认）</html:option>
+      </html:select>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
+        会自动按厂商与模型协议发送对应参数；不支持思考参数的模型不会附加该字段，遇到代理报错时也会自动降级兼容。
+      </html:div>
+
+      <html:label for="zmt-llm-timeout">响应超时（秒）</html:label>
+      <html:input id="zmt-llm-timeout" type="number" min="15" max="1800" step="10" data-zmt-key="llmTimeoutSec" placeholder="120" style="width: 120px; padding: 4px 6px;" />
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
+        针对首字节等待或流式生成停滞（有效范围 15–1800 秒）。模型持续吐字或思考时会自动续期；本地慢速模型或深度思考可按需调大（如 300–600 秒）。
+      </html:div>
 
       <html:label for="zmt-target-lang">目标语言</html:label>
       <html:input id="zmt-target-lang" type="text" data-zmt-key="targetLang" placeholder="zh-CN 或 简体中文" style="padding: 4px 6px;" />
@@ -101,6 +151,33 @@
       </html:label>
       <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
         识别出的上述内容不发送给翻译模型。版式特殊或需要翻译参考文献时可关闭。独立公式和代码始终保留原文。
+      </html:div>
+      <html:label for="zmt-filter-cover-page">封面页过滤</html:label>
+      <html:label style="display: flex; align-items: center; gap: 6px;">
+        <html:input id="zmt-filter-cover-page" type="checkbox" data-zmt-key="filterCoverPage" />
+        自动过滤无用封面页（如 IOPscience、ResearchGate、JSTOR 等下载声明/推荐页）
+      </html:label>
+      <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
+        命中的封面页不会参与翻译，也不会写入译文文件；正文页码仍与原 PDF 严格一致。若误判，关闭此项后重译即可直接复用解析缓存恢复。
+      </html:div>
+    </html:div>
+  </groupbox>
+
+  <groupbox style="margin-bottom: 12px;">
+    <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">外部 Agent 协作设置</html:h2></label>
+    <html:div style="display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 8px 12px; align-items: start; padding: 6px 4px;">
+      <html:label for="zmt-agent-prompt-template" style="padding-top: 5px;">Agent 提示词模板（可选）</html:label>
+      <html:div style="display: flex; flex-direction: column; gap: 6px;">
+        <html:textarea id="zmt-agent-prompt-template" data-zmt-key="agentPromptTemplate" rows="6"
+          placeholder="留空即使用内置默认模板。点击下方「载入默认模板以便修改」可基于默认内容自定义。"
+          style="width: 100%; padding: 6px; resize: vertical; box-sizing: border-box; font: inherit;"></html:textarea>
+        <html:div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <html:button type="button" id="zmt-load-default-agent-prompt">载入默认模板以便修改</html:button>
+          <html:button type="button" id="zmt-reset-agent-prompt">恢复默认</html:button>
+        </html:div>
+        <html:div style="font-size: 12px; opacity: 0.82; line-height: 1.5;">
+          支持占位符：<html:code>{{sourcePath}}</html:code>、<html:code>{{outputPath}}</html:code>、<html:code>{{metaPath}}</html:code>、<html:code>{{targetLang}}</html:code>、<html:code>{{title}}</html:code>、<html:code>{{journal}}</html:code>、<html:code>{{blockCount}}</html:code>、<html:code>{{skippedCoverNote}}</html:code>、<html:code>{{customPrompt}}</html:code>、<html:code>{{customPromptSection}}</html:code>。
+        </html:div>
       </html:div>
     </html:div>
   </groupbox>

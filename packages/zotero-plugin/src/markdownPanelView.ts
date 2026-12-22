@@ -1,8 +1,10 @@
 import katex from 'katex';
 import MarkdownIt from 'markdown-it';
-import type { TranslatedBlock, ZmtDocument } from '@zmt/core';
+import type { PdfJumpTarget, TranslatedBlock, ZmtDocument } from '@zmt/core';
+import { writeTextToClipboard } from './clipboard';
 import { KATEX_FONTFACE_CSS, KATEX_RULES_CSS, PANEL_CSS } from './generatedStyles';
 import { safeClearTimeout, safeSetTimeout } from './runtimeCompat';
+import { extractSelectionFormats, getSelectionRangeInContent } from './selectionCopy';
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const FONTFACE_STYLE_ID = 'zmt-katex-fontfaces';
@@ -23,15 +25,36 @@ const STEP_LABELS: Record<'prepare' | 'parsing' | 'translating' | 'saving', stri
   saving: '保存附件',
 };
 
+export interface AgentPromptReadyInfo {
+  sourcePath: string;
+  outputPath: string;
+  blockCount: number;
+  pendingCount: number;
+  skippedCoverSummary?: string;
+}
+
 export interface PanelViewCallbacks {
   onRetranslate(refreshParse?: boolean): void;
   onStartTranslate(): void;
+  onCopyAgentPrompt(refreshParse?: boolean): void;
+  onRefreshTranslation(): void;
+  onOpenDirectory(): void;
   onCancel(): void;
   onOpenFile(): void;
   onOpenSettings(): void;
   onClose(): void;
   onToggleFollow(enabled: boolean): void;
-  onJumpToPage(pageIndex: number): void;
+  onJumpToBlock(target: PdfJumpTarget): void;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\n/g, '&#10;');
 }
 
 function installKatexPlugin(md: MarkdownIt): void {
@@ -46,7 +69,7 @@ function installKatexPlugin(md: MarkdownIt): void {
     } catch {
       const escaped = md.utils.escapeHtml(tex);
       return displayMode
-        ? `<div class="zmt-math-block zmt-math-error">${escaped}</div>`
+        ? `<div class="zmt-math-error">${escaped}</div>`
         : `<span class="zmt-math-error">${escaped}</span>`;
     }
   };
@@ -95,8 +118,10 @@ function installKatexPlugin(md: MarkdownIt): void {
     return true;
   });
 
-  md.renderer.rules.zmt_math_block = (tokens, idx) =>
-    `<div class="zmt-math-block">${renderMath(tokens[idx].content, true)}</div>\n`;
+  md.renderer.rules.zmt_math_block = (tokens, idx) => {
+    const tex = tokens[idx].content;
+    return `<div class="zmt-math-block" data-zmt-math="block" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, true)}</div>\n`;
+  };
 
   md.inline.ruler.after('escape', 'zmt_math_inline', (state, silent) => {
     const start = state.pos;
@@ -138,9 +163,38 @@ function installKatexPlugin(md: MarkdownIt): void {
     return false;
   });
 
-  md.renderer.rules.zmt_math_inline = (tokens, idx) => renderMath(tokens[idx].content, false);
-  md.renderer.rules.zmt_math_inline_display = (tokens, idx) =>
-    `<div class="zmt-math-block">${renderMath(tokens[idx].content, true)}</div>`;
+  md.renderer.rules.zmt_math_inline = (tokens, idx) => {
+    const tex = tokens[idx].content;
+    return `<span class="zmt-math-inline" data-zmt-math="inline" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, false)}</span>`;
+  };
+  md.renderer.rules.zmt_math_inline_display = (tokens, idx) => {
+    const tex = tokens[idx].content;
+    return `<div class="zmt-math-block" data-zmt-math="block" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, true)}</div>`;
+  };
+}
+
+function installSafeSupSubPlugin(md: MarkdownIt): void {
+  const SUP_SUB_RE = /^<(sup|sub)>([^<>]{1,64})<\/\1>/i;
+
+  md.inline.ruler.after('escape', 'zmt_safe_sup_sub', (state, silent) => {
+    const start = state.pos;
+    if (state.src[start] !== '<') return false;
+    const match = state.src.slice(start).match(SUP_SUB_RE);
+    if (!match) return false;
+    if (!silent) {
+      const tag = match[1].toLowerCase();
+      const token = state.push('zmt_safe_sup_sub', tag, 0);
+      token.tag = tag;
+      token.content = match[2];
+    }
+    state.pos = start + match[0].length;
+    return true;
+  });
+
+  md.renderer.rules.zmt_safe_sup_sub = (tokens, idx) => {
+    const tag = tokens[idx].tag === 'sub' ? 'sub' : 'sup';
+    return `<${tag}>${md.utils.escapeHtml(tokens[idx].content)}</${tag}>`;
+  };
 }
 
 const sharedMd = new MarkdownIt({
@@ -150,6 +204,11 @@ const sharedMd = new MarkdownIt({
   typographer: false,
 });
 installKatexPlugin(sharedMd);
+installSafeSupSubPlugin(sharedMd);
+
+export function renderMarkdownToHtml(markdown: string): string {
+  return sharedMd.render(markdown);
+}
 
 /** Zotero's main document is XHTML. Parse generated HTML in an inert HTML
  * template so void elements, MathML and SVG use the correct parser and namespaces. */
@@ -222,14 +281,22 @@ export class MarkdownPanelView {
   private readonly copyErrorBtn: HTMLButtonElement;
 
   private readonly noticeEl: HTMLElement;
+  private readonly agentCardEl: HTMLElement;
+  private readonly agentMetaEl: HTMLElement;
+  private readonly agentSourceEl: HTMLElement;
+  private readonly agentOutputEl: HTMLElement;
   private readonly logPanelEl: HTMLElement;
   private readonly logLinesEl: HTMLElement;
 
   private readonly tocEl: HTMLElement;
   private readonly tocListEl: HTMLElement;
   private readonly contentEl: HTMLElement;
+  private readonly contextMenuEl: HTMLElement;
   private readonly blockRenderer = new MarkdownBlockRenderer();
+  private readonly blockSources = new Map<string, string>();
+  private readonly cleanupContextListeners: Array<() => void> = [];
 
+  private pendingCopyRange: Range | null = null;
   private noticeTimer: unknown = null;
   private activeStage: StepStage = 'prepare';
   private lastErrorText = '';
@@ -280,6 +347,7 @@ export class MarkdownPanelView {
 
     const spacer = this.el('div', 'zmt-spacer');
     this.logToggleBtn = this.btn('日志', 'zmt-btn', '显示/隐藏翻译进度日志');
+    const refreshBtn = this.btn('刷新', 'zmt-btn', '重新加载本地或外部 Agent 写入的 .zh.md 译文');
     this.retranslateBtn = this.btn('翻译 / 重译', 'zmt-btn', '优先复用 MinerU 解析缓存并重译，覆盖 .zh.md。按住 Shift 点击可强制重新解析');
     this.openFileBtn = this.btn('打开文件', 'zmt-btn', '用系统编辑器打开 .zh.md');
     const settingsBtn = this.btn('设置', 'zmt-btn', '打开插件设置');
@@ -291,6 +359,7 @@ export class MarkdownPanelView {
       this.searchInput,
       spacer,
       this.logToggleBtn,
+      refreshBtn,
       this.retranslateBtn,
       this.openFileBtn,
       settingsBtn,
@@ -347,6 +416,32 @@ export class MarkdownPanelView {
     this.noticeEl.hidden = true;
     header.appendChild(this.noticeEl);
 
+    // Agent Collaboration Ready Card
+    this.agentCardEl = this.el('div', 'zmt-agent-card');
+    this.agentCardEl.hidden = true;
+    const agentHeader = this.el('div', 'zmt-agent-header');
+    agentHeader.appendChild(this.el('div', 'zmt-agent-title', '已复制 Agent 翻译提示词 ✓'));
+    const agentCloseBtn = this.btn('×', 'zmt-btn zmt-btn-sm', '关闭提示');
+    agentHeader.appendChild(agentCloseBtn);
+    this.agentMetaEl = this.el('div', 'zmt-agent-meta');
+    const agentPaths = this.el('div', 'zmt-agent-paths');
+    const srcRow = this.el('div', 'zmt-agent-path-row');
+    srcRow.appendChild(this.el('span', 'zmt-agent-path-label', '源文件：'));
+    this.agentSourceEl = this.el('code', 'zmt-agent-path-val');
+    srcRow.appendChild(this.agentSourceEl);
+    const outRow = this.el('div', 'zmt-agent-path-row');
+    outRow.appendChild(this.el('span', 'zmt-agent-path-label', '目标路径：'));
+    this.agentOutputEl = this.el('code', 'zmt-agent-path-val');
+    outRow.appendChild(this.agentOutputEl);
+    agentPaths.append(srcRow, outRow);
+    const agentActions = this.el('div', 'zmt-agent-actions');
+    const agentLoadBtn = this.btn('已写完，立即加载译文', 'zmt-btn zmt-btn-sm zmt-btn-primary', '扫描并补全定位索引后加载 .zh.md');
+    const agentRecopyBtn = this.btn('重新复制提示词', 'zmt-btn zmt-btn-sm', '按当前设置重新复制提示词');
+    const agentDirBtn = this.btn('打开输出目录', 'zmt-btn zmt-btn-sm', '在文件管理器中打开目标目录');
+    agentActions.append(agentLoadBtn, agentRecopyBtn, agentDirBtn);
+    this.agentCardEl.append(agentHeader, this.agentMetaEl, agentPaths, agentActions);
+    header.appendChild(this.agentCardEl);
+
     // Live Log Drawer
     this.logPanelEl = this.el('div', 'zmt-log-panel');
     this.logPanelEl.hidden = true;
@@ -372,6 +467,26 @@ export class MarkdownPanelView {
     body.append(this.tocEl, this.contentEl);
     this.rootEl.appendChild(body);
 
+    // Custom context menu for dual-format copy (plain text & Markdown/LaTeX)
+    this.contextMenuEl = this.el('div', 'zmt-context-menu');
+    this.contextMenuEl.setAttribute('role', 'menu');
+    this.contextMenuEl.hidden = true;
+
+    const copyPlainBtn = this.createMenuButton(
+      '复制文字格式',
+      '干净纯文本，适合文档与聊天框',
+      () => this.copySelection('plain')
+    );
+    const copyMdBtn = this.createMenuButton(
+      '复制 MD 格式',
+      '保留 Markdown 语法与 LaTeX 公式',
+      () => this.copySelection('markdown')
+    );
+    this.contextMenuEl.append(copyPlainBtn, copyMdBtn);
+    this.rootEl.appendChild(this.contextMenuEl);
+
+    this.attachContextMenuHandlers();
+
     // Wire events
     tocBtn.addEventListener('click', () => {
       this.tocEl.hidden = !this.tocEl.hidden;
@@ -384,7 +499,12 @@ export class MarkdownPanelView {
       this.logEntries = [];
       this.logLinesEl.textContent = '';
     });
+    refreshBtn.addEventListener('click', () => this.callbacks.onRefreshTranslation());
     this.retranslateBtn.addEventListener('click', (event) => this.callbacks.onRetranslate(event.shiftKey));
+    agentCloseBtn.addEventListener('click', () => this.hideAgentPromptReady());
+    agentLoadBtn.addEventListener('click', () => this.callbacks.onRefreshTranslation());
+    agentRecopyBtn.addEventListener('click', (event) => this.callbacks.onCopyAgentPrompt(event.shiftKey));
+    agentDirBtn.addEventListener('click', () => this.callbacks.onOpenDirectory());
     this.openFileBtn.addEventListener('click', () => this.callbacks.onOpenFile());
     settingsBtn.addEventListener('click', () => this.callbacks.onOpenSettings());
     closeBtn.addEventListener('click', () => this.callbacks.onClose());
@@ -434,19 +554,156 @@ export class MarkdownPanelView {
     return b;
   }
 
+  private createMenuButton(title: string, desc: string, onClick: () => void): HTMLButtonElement {
+    const b = this.ownerDoc.createElementNS(HTML_NS, 'button') as HTMLButtonElement;
+    b.type = 'button';
+    b.className = 'zmt-context-item';
+    b.setAttribute('role', 'menuitem');
+    b.appendChild(this.el('span', 'zmt-context-title', title));
+    b.appendChild(this.el('span', 'zmt-context-desc', desc));
+    // Keep text selection alive when pressing down on the menu item
+    b.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    b.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onClick();
+    });
+    return b;
+  }
+
+  private hideContextMenu(): void {
+    this.contextMenuEl.hidden = true;
+    this.pendingCopyRange = null;
+  }
+
+  private attachContextMenuHandlers(): void {
+    const onContextMenu = (e: MouseEvent) => {
+      const range = getSelectionRangeInContent(this.shadow, this.ownerDoc, this.contentEl);
+      if (!range) {
+        this.hideContextMenu();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      this.pendingCopyRange = range.cloneRange();
+
+      this.contextMenuEl.hidden = false;
+      this.contextMenuEl.style.left = '0px';
+      this.contextMenuEl.style.top = '0px';
+
+      const win = this.ownerDoc.defaultView;
+      const menuRect = this.contextMenuEl.getBoundingClientRect();
+      const rootRect = this.rootEl.getBoundingClientRect();
+      const menuW = menuRect.width || 220;
+      const menuH = menuRect.height || 96;
+      const viewW = win?.innerWidth || rootRect.right || 1200;
+      const viewH = win?.innerHeight || rootRect.bottom || 800;
+
+      const x = Math.max(8, Math.min(e.clientX, viewW - menuW - 8));
+      const y = Math.max(8, Math.min(e.clientY, viewH - menuH - 8));
+      this.contextMenuEl.style.left = `${x}px`;
+      this.contextMenuEl.style.top = `${y}px`;
+    };
+
+    const onOutsidePointer = (e: Event) => {
+      if (this.contextMenuEl.hidden) return;
+      const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+      if (path.includes(this.contextMenuEl)) return;
+      this.hideContextMenu();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !this.contextMenuEl.hidden) {
+        this.hideContextMenu();
+      }
+    };
+
+    const onDismiss = () => {
+      if (!this.contextMenuEl.hidden) this.hideContextMenu();
+    };
+
+    this.contentEl.addEventListener('contextmenu', onContextMenu);
+    this.shadow.addEventListener('mousedown', onOutsidePointer);
+    this.ownerDoc.addEventListener('mousedown', onOutsidePointer);
+    this.ownerDoc.addEventListener('keydown', onKeyDown);
+    this.contentEl.addEventListener('scroll', onDismiss, { passive: true });
+    const win = this.ownerDoc.defaultView;
+    win?.addEventListener('blur', onDismiss);
+    win?.addEventListener('resize', onDismiss);
+
+    this.cleanupContextListeners.push(() => {
+      this.contentEl.removeEventListener('contextmenu', onContextMenu);
+      this.shadow.removeEventListener('mousedown', onOutsidePointer);
+      this.ownerDoc.removeEventListener('mousedown', onOutsidePointer);
+      this.ownerDoc.removeEventListener('keydown', onKeyDown);
+      this.contentEl.removeEventListener('scroll', onDismiss);
+      win?.removeEventListener('blur', onDismiss);
+      win?.removeEventListener('resize', onDismiss);
+    });
+  }
+
+  private copySelection(mode: 'plain' | 'markdown'): void {
+    const range = this.pendingCopyRange ?? getSelectionRangeInContent(this.shadow, this.ownerDoc, this.contentEl);
+    this.hideContextMenu();
+    if (!range) {
+      this.showNotice('未检测到有效选区');
+      return;
+    }
+    const { plainText, markdown } = extractSelectionFormats(range, this.contentEl, this.blockSources);
+    const text = mode === 'markdown' ? markdown : plainText;
+    if (!text) {
+      this.showNotice('选区内容为空，未复制');
+      return;
+    }
+    const label = mode === 'markdown' ? '已复制 MD 格式' : '已复制文字格式';
+    this.writeClipboardText(text, () => this.showNotice(`${label}（${text.length} 字符）`));
+  }
+
+  private writeClipboardText(text: string, onDone: () => void): void {
+    void writeTextToClipboard(text, this.ownerDoc).then((ok) => {
+      if (ok) onDone();
+    });
+  }
+
   private renderEmptyState(): void {
+    this.blockSources.clear();
     this.contentEl.textContent = '';
     const empty = this.el('div', 'zmt-empty');
-    empty.appendChild(this.el('p', '', '准备就绪：点击下方按钮开始生成本篇文献的 Markdown 译文。'));
+    empty.appendChild(this.el('p', '', '准备就绪：选择内置模型直接翻译，或复制提示词交给外部 AI Agent。'));
     const sub = this.el('p', 'zmt-empty-sub');
     sub.append('译文将以单文件 ');
     sub.appendChild(this.el('code', '', '.zh.md'));
-    sub.append(' 附件保存在当前文献条目下，并支持 PDF 划词双向定位。');
+    sub.append(' 附件保存在当前文献条目下，并支持 PDF 段落级双向定位。');
     empty.appendChild(sub);
+    const actions = this.el('div', 'zmt-empty-actions');
     const startBtn = this.btn('立即翻译本篇', 'zmt-btn zmt-btn-primary');
     startBtn.addEventListener('click', () => this.callbacks.onStartTranslate());
-    empty.appendChild(startBtn);
+    const agentBtn = this.btn('复制提示词给 Agent', 'zmt-btn');
+    agentBtn.addEventListener('click', (event) => this.callbacks.onCopyAgentPrompt(event.shiftKey));
+    const loadBtn = this.btn('加载本地译文', 'zmt-btn');
+    loadBtn.addEventListener('click', () => this.callbacks.onRefreshTranslation());
+    actions.append(startBtn, agentBtn, loadBtn);
+    empty.appendChild(actions);
     this.contentEl.appendChild(empty);
+  }
+
+  public showAgentPromptReady(info: AgentPromptReadyInfo): void {
+    const parts = [`共 ${info.blockCount} 块（待译 ${info.pendingCount} 块）`];
+    if (info.skippedCoverSummary) parts.push(info.skippedCoverSummary);
+    parts.push('粘贴给外部 Agent 执行；切回 Zotero 时会自动检测并加载新译文。');
+    this.agentMetaEl.textContent = parts.join(' · ');
+    this.agentSourceEl.textContent = info.sourcePath;
+    this.agentSourceEl.title = info.sourcePath;
+    this.agentOutputEl.textContent = info.outputPath;
+    this.agentOutputEl.title = info.outputPath;
+    this.agentCardEl.hidden = false;
+  }
+
+  public hideAgentPromptReady(): void {
+    this.agentCardEl.hidden = true;
   }
 
   private setLogVisible(visible: boolean): void {
@@ -510,7 +767,7 @@ export class MarkdownPanelView {
     });
   }
 
-  public setStep(stage: StepStage, message: string, current?: number, total?: number): void {
+  public setStep(stage: StepStage, message: string, current?: number, total?: number, ephemeral = false): void {
     this.stepperWrapEl.hidden = false;
     this.activeStage = stage;
     this.updateStepperVisual(stage, false);
@@ -527,7 +784,9 @@ export class MarkdownPanelView {
       this.progressBarEl.classList.add('is-indeterminate');
     }
 
-    this.appendLog('info', message);
+    if (!ephemeral) {
+      this.appendLog('info', message);
+    }
   }
 
   public finishRun(noticeMessage?: string): void {
@@ -600,15 +859,7 @@ export class MarkdownPanelView {
         this.copyErrorBtn.textContent = '复制报错';
       }, 1800);
     };
-    const nav = this.ownerDoc.defaultView?.navigator;
-    if (nav?.clipboard?.writeText) {
-      nav.clipboard
-        .writeText(text)
-        .then(done)
-        .catch(() => this.fallbackCopy(text, done));
-    } else {
-      this.fallbackCopy(text, done);
-    }
+    this.writeClipboardText(text, done);
   }
 
   private fallbackCopy(text: string, onDone: () => void): void {
@@ -682,6 +933,7 @@ export class MarkdownPanelView {
     }
 
     const prevScroll = this.contentEl.scrollTop;
+    this.blockSources.clear();
     const frag = this.ownerDoc.createDocumentFragment();
     const tocFrag = this.ownerDoc.createDocumentFragment();
     let headingCount = 0;
@@ -705,13 +957,22 @@ export class MarkdownPanelView {
           block.type === 'heading' && block.level && !/^#{1,6}\s/.test(text)
             ? `${'#'.repeat(Math.min(Math.max(block.level, 1), 6))} ${text}`
             : text;
+        this.blockSources.set(block.id, mdSource);
         if (!this.blockRenderer.render(article, mdSource)) plainCount++;
       }
 
-      const pagePill = this.btn(`P.${block.page + 1}`, 'zmt-page-pill', `跳回原 PDF 第 ${block.page + 1} 页`);
+      const pagePill = this.btn(`P.${block.page + 1}`, 'zmt-page-pill', `定位到原 PDF 第 ${block.page + 1} 页对应段落`);
       pagePill.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.callbacks.onJumpToPage(block.page);
+        article.classList.remove('zmt-block-jump-pulse');
+        void article.offsetWidth;
+        article.classList.add('zmt-block-jump-pulse');
+        this.callbacks.onJumpToBlock({
+          blockId: block.id,
+          page: block.page,
+          bbox: block.bbox,
+          src: block.src,
+        });
       });
       article.appendChild(pagePill);
       frag.appendChild(article);
@@ -724,7 +985,12 @@ export class MarkdownPanelView {
         itemBtn.style.paddingLeft = `${6 + indent}px`;
         itemBtn.addEventListener('click', () => {
           this.highlightBlock(block.id);
-          this.callbacks.onJumpToPage(block.page);
+          this.callbacks.onJumpToBlock({
+            blockId: block.id,
+            page: block.page,
+            bbox: block.bbox,
+            src: block.src,
+          });
         });
         tocFrag.appendChild(itemBtn);
       }
@@ -788,6 +1054,12 @@ export class MarkdownPanelView {
       safeClearTimeout(this.noticeTimer);
       this.noticeTimer = null;
     }
+    this.hideContextMenu();
+    for (const cleanup of this.cleanupContextListeners) {
+      cleanup();
+    }
+    this.cleanupContextListeners.length = 0;
+    this.blockSources.clear();
     this.hostEl.textContent = '';
   }
 }

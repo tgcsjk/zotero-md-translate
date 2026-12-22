@@ -1,9 +1,11 @@
 import {
   assembleZmtFromTranslatedBlocks,
+  isReasoningEffort,
   MinerUCloudParser,
   OpenAITranslator,
   parseZmtMarkdown,
   translatePdfToZmtDocument,
+  type ReasoningEffort,
   type SourceBlock,
   type TranslatedBlock,
 } from '@zmt/core';
@@ -91,12 +93,15 @@ function printHelp(): void {
   --llm-url <url>                OpenAI 兼容 Base URL (默认: OPENAI_BASE_URL)
   --llm-key <key>                OpenAI 兼容 API Key (默认: OPENAI_API_KEY)
   --llm-model <model>            翻译模型名 (默认: OPENAI_MODEL 或 gpt-4o-mini)
+  --reasoning-effort <level>     思考强度 auto|minimal|low|medium|high (默认: minimal)
+  --timeout <seconds>            响应空闲超时秒数 15-1800 (默认: 120)
   --target-lang <lang>           目标语言 (默认: 简体中文)
   --title <title>                文献标题（用于翻译上下文、元数据或新建条目）
   --journal <name>               文献的期刊或出版物名称
   --prompt <text>                补充术语和文风要求
   --small-batches                用小批量翻译，适合输出较短的模型
   --no-content-filter            翻译包括作者和参考文献在内的所有文本
+  --no-cover-filter              不过滤 IOPscience / ResearchGate 等下载封面页
   --no-open                      导入后不自动打开阅读器分屏
   --help                         显示本帮助信息
 `);
@@ -275,14 +280,23 @@ async function main(): Promise<void> {
         baseUrl: flagStr(args.flags, 'mineru-url', 'MINERU_BASE_URL', 'https://mineru.net'),
         modelVersion: flagStr(args.flags, 'model-version', undefined, 'vlm'),
       });
+      const rawEffort = flagStr(args.flags, 'reasoning-effort', undefined, 'minimal').trim();
+      const reasoningEffort: ReasoningEffort = isReasoningEffort(rawEffort) ? rawEffort : 'minimal';
+      const rawTimeout = Number(flagStr(args.flags, 'timeout', undefined, '120'));
+      const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.min(1800, Math.max(15, Math.round(rawTimeout)))
+        : 120;
       const translator = new OpenAITranslator({
         baseUrl: llmUrl,
         apiKey: llmKey,
         model: llmModel,
         targetLang,
+        reasoningEffort,
+        timeoutMs: timeoutSec * 1000,
         translationMode: flagBool(args.flags, 'small-batches') ? 'small' : 'auto',
         translationPrompt: flagStr(args.flags, 'prompt'),
         filterNonContent: !flagBool(args.flags, 'no-content-filter'),
+        filterCoverPage: !flagBool(args.flags, 'no-cover-filter'),
       });
 
       const doc = await translatePdfToZmtDocument({

@@ -72,7 +72,61 @@ export interface MatchResult {
   pageDelta: number;
 }
 
+export interface CoverPageDecision {
+  page: number;
+  ruleId: string;
+  publisher: string;
+  matchedSignals: string[];
+}
+
+export interface PdfJumpTarget {
+  blockId: string;
+  page: number;
+  bbox?: BBox;
+  src?: string;
+}
+
 export type ProgressStage = 'parsing' | 'translating' | 'assembling' | 'saving' | 'done';
+
+export type LlmProviderCategory = 'international' | 'domestic' | 'local' | 'custom';
+
+export type LlmProviderId =
+  | 'openai'
+  | 'gemini'
+  | 'anthropic'
+  | 'openrouter'
+  | 'xai'
+  | 'groq'
+  | 'deepseek'
+  | 'dashscope'
+  | 'volcengine'
+  | 'zhipu'
+  | 'moonshot'
+  | 'siliconflow'
+  | 'minimax'
+  | 'ollama'
+  | 'lmstudio'
+  | 'local-openai'
+  | 'custom';
+
+export interface LlmProviderPreset {
+  id: LlmProviderId;
+  name: string;
+  category: LlmProviderCategory;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  modelPlaceholder: string;
+  requiresApiKey: boolean;
+  apiKeyPlaceholder: string;
+  note?: string;
+}
+
+export type ReasoningEffort = 'auto' | 'minimal' | 'low' | 'medium' | 'high';
+
+export interface HttpByteStreamReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+  cancel?(reason?: unknown): Promise<void>;
+}
 
 export interface ProgressEvent {
   stage: ProgressStage;
@@ -80,6 +134,8 @@ export interface ProgressEvent {
   current?: number;
   total?: number;
   partialBlocks?: TranslatedBlock[];
+  /** When true, update transient progress status without appending a permanent log entry. */
+  ephemeral?: boolean;
 }
 
 export interface HttpResponseLike {
@@ -87,6 +143,7 @@ export interface HttpResponseLike {
   status: number;
   statusText: string;
   headers: { get(name: string): string | null };
+  body?: { getReader(): HttpByteStreamReader } | null;
   json(): Promise<unknown>;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -99,6 +156,8 @@ export type HttpFetch = (
     headers?: Record<string, string>;
     body?: string | Uint8Array | ArrayBuffer;
     signal?: AbortSignal;
+    timeoutMs?: number;
+    stream?: boolean;
   }
 ) => Promise<HttpResponseLike>;
 
@@ -120,10 +179,16 @@ export interface PaperContext {
 }
 
 export interface TranslatorConfig {
+  provider?: LlmProviderId;
   baseUrl: string;
   apiKey: string;
   model: string;
   targetLang?: string;
+  reasoningEffort?: ReasoningEffort;
+  /** Idle / first-byte timeout in milliseconds. Resets on every streamed chunk or SSE heartbeat. */
+  timeoutMs?: number;
+  /** Prefer SSE streaming when supported by the server and fetch adapter (defaults to true). */
+  stream?: boolean;
   translationMode?: 'auto' | 'small';
   maxBatchChars?: number;
   maxBatchBlocks?: number;
@@ -131,8 +196,12 @@ export interface TranslatorConfig {
   temperature?: number;
   fetchImpl?: HttpFetch;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  setTimeoutImpl?: (fn: () => void, ms: number) => unknown;
+  clearTimeoutImpl?: (id: unknown) => void;
+  createAbortControllerImpl?: () => { signal: AbortSignal; abort(): void };
   customSystemPrompt?: string;
   /** Appended terminology/style guidance, leaving the format contract in place. */
   translationPrompt?: string;
   filterNonContent?: boolean;
+  filterCoverPage?: boolean;
 }

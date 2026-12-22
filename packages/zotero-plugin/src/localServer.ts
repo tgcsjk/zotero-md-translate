@@ -213,7 +213,10 @@ export class LocalServer {
           parserProvider: cfg.parserProvider,
           hasMinerUToken: Boolean(cfg.mineruApiToken),
           hasLlmKey: Boolean(cfg.llmApiKey),
+          llmProvider: cfg.llmProvider,
           llmModel: cfg.llmModel,
+          reasoningEffort: cfg.reasoningEffort,
+          llmTimeoutSec: cfg.llmTimeoutSec,
           activePaper,
         });
       },

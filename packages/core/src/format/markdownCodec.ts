@@ -7,7 +7,7 @@ import type {
 } from '../types.js';
 
 const MAX_SRC_LEN = 1600;
-const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)\s*-->\s*$/gm;
+const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)((?:\s+(?:p=?\d+|keep))*)\s*-->\s*$/gm;
 const META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)\r?\n?\s*-->\s*$/;
 
 function collapseWhitespace(text: string): string {
@@ -146,33 +146,94 @@ function splitPlainMarkdownToBlocks(markdown: string): TranslatedBlock[] {
   });
 }
 
-function parseAnchorSections(body: string): Map<string, string> {
-  const map = new Map<string, string>();
+export interface ParsedAnchorSection {
+  id: string;
+  content: string;
+  /** Optional 0-based physical PDF page parsed from lightweight `<!-- zt:b5 p=2 -->` hint. */
+  pageHint?: number;
+  /** True when the anchor includes the `keep` marker for preserved/untranslated blocks. */
+  keep?: boolean;
+}
+
+export function parseAnchorSectionList(body: string): ParsedAnchorSection[] {
   BLOCK_ANCHOR_RE.lastIndex = 0;
-  const matches: Array<{ id: string; start: number; contentStart: number }> = [];
+  const matches: Array<{ id: string; pageHint?: number; keep?: boolean; start: number; contentStart: number }> = [];
   let match: RegExpExecArray | null;
   while ((match = BLOCK_ANCHOR_RE.exec(body)) !== null) {
+    const flags = match[2] || '';
+    const pageMatch = flags.match(/\bp=?(\d+)\b/i);
+    const rawPage = pageMatch ? Number(pageMatch[1]) : undefined;
+    const pageHint = rawPage !== undefined && Number.isFinite(rawPage) && rawPage >= 1
+      ? Math.floor(rawPage) - 1
+      : undefined;
+    const keep = /\bkeep\b/i.test(flags);
     matches.push({
       id: match[1],
+      pageHint,
+      keep: keep || undefined,
       start: match.index,
       contentStart: match.index + match[0].length,
     });
   }
 
+  const sections: ParsedAnchorSection[] = [];
   for (let i = 0; i < matches.length; i++) {
     const cur = matches[i];
     const end = i + 1 < matches.length ? matches[i + 1].start : body.length;
     const content = body.slice(cur.contentStart, end).trim();
-    map.set(cur.id, content);
+    sections.push({
+      id: cur.id,
+      content,
+      ...(cur.pageHint !== undefined ? { pageHint: cur.pageHint } : {}),
+      ...(cur.keep ? { keep: true } : {}),
+    });
+  }
+  return sections;
+}
+
+function parseAnchorSections(body: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const s of parseAnchorSectionList(body)) {
+    map.set(s.id, s.content);
   }
   return map;
+}
+
+function blocksFromAnchoredBody(body: string): TranslatedBlock[] {
+  const sections = parseAnchorSectionList(body);
+  if (sections.length === 0) return splitPlainMarkdownToBlocks(body);
+  return sections.map((s) => {
+    const headingMatch = s.content.match(/^(#{1,6})\s+/);
+    let type: BlockType = 'text';
+    let level: number | undefined;
+    if (headingMatch) {
+      type = 'heading';
+      level = headingMatch[1].length;
+    } else if (/^\$\$[\s\S]*\$\$$/.test(s.content)) {
+      type = 'equation';
+    } else if (/^```[\s\S]*```$/.test(s.content)) {
+      type = 'code';
+    } else if (/^\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(s.content)) {
+      type = 'table';
+    } else if (/^(\s*[-*+]|\s*\d+\.)\s+/m.test(s.content)) {
+      type = 'list';
+    }
+    return {
+      id: s.id,
+      page: s.pageHint ?? 0,
+      type,
+      ...(level !== undefined ? { level } : {}),
+      src: '',
+      translated: s.content,
+    };
+  });
 }
 
 export function parseZmtMarkdown(markdown: string): ZmtDocument {
   const metaMatch = markdown.match(META_COMMENT_RE);
 
   if (!metaMatch) {
-    const blocks = splitPlainMarkdownToBlocks(markdown);
+    const blocks = blocksFromAnchoredBody(markdown);
     return {
       meta: {
         version: 1,

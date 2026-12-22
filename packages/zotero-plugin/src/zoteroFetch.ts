@@ -24,7 +24,32 @@ function copyToHostUint8Array(
   return cloned;
 }
 
-function wrapFetchResponse(res: Response): HttpResponseLike {
+function wrapFetchResponse(res: Response, signal?: AbortSignal): HttpResponseLike {
+  const rawBody = res.body;
+  const body =
+    rawBody && typeof rawBody.getReader === 'function'
+      ? {
+          getReader() {
+            const reader = rawBody.getReader();
+            return {
+              async read(): Promise<{ done: boolean; value?: Uint8Array }> {
+                const resChunk = await raceWithAbort(reader.read(), signal);
+                if (resChunk.done) return { done: true };
+                const local = resChunk.value ? toLocalUint8Array(resChunk.value) : null;
+                return { done: false, value: local ?? new Uint8Array(0) };
+              },
+              async cancel(reason?: unknown): Promise<void> {
+                try {
+                  await reader.cancel(reason);
+                } catch {
+                  // ignore cancel errors
+                }
+              },
+            };
+          },
+        }
+      : null;
+
   return {
     ok: Boolean(res.ok),
     status: Number(res.status),
@@ -38,6 +63,7 @@ function wrapFetchResponse(res: Response): HttpResponseLike {
         }
       },
     },
+    body,
     async text(): Promise<string> {
       return await res.text();
     },
@@ -85,6 +111,14 @@ async function requestViaZoteroHTTP(
     }
   }
 
+  const customTimeout = Number(init?.timeoutMs);
+  const timeout =
+    Number.isFinite(customTimeout) && customTimeout >= 1000
+      ? Math.round(customTimeout)
+      : method === 'POST' && /\/chat\/completions(?:[?#]|$)/i.test(url)
+        ? 600_000
+        : DEFAULT_TIMEOUT_MS;
+
   const options: {
     body?: string | Uint8Array | null;
     headers?: Record<string, string>;
@@ -94,10 +128,7 @@ async function requestViaZoteroHTTP(
   } = {
     responseType: 'arraybuffer',
     successCodes: false,
-    // Longer translations may take several minutes to generate before returning JSON.
-    timeout: method === 'POST' && /\/chat\/completions(?:[?#]|$)/i.test(url)
-      ? 600_000
-      : DEFAULT_TIMEOUT_MS,
+    timeout,
   };
   if (init?.headers && Object.keys(init.headers).length > 0) {
     options.headers = { ...init.headers };
@@ -229,7 +260,7 @@ async function requestViaFetch(
     const res = rawSignal && !isNativeSignal
       ? await raceWithAbort(runFetch(), rawSignal)
       : await runFetch();
-    return wrapFetchResponse(res);
+    return wrapFetchResponse(res, rawSignal);
   } catch (err) {
     if (rawSignal?.aborted) {
       throw new Error('Operation aborted');
@@ -250,7 +281,7 @@ export const zoteroFetch: HttpFetch = async (url, init) => {
   const method = (init?.method ?? 'GET').toUpperCase();
   const hasZoteroHTTP = typeof Zotero?.HTTP?.request === 'function';
 
-  if (method === 'PUT') {
+  if (method === 'PUT' || init?.stream === true) {
     try {
       return await requestViaFetch(method, url, init);
     } catch (err) {

@@ -39,6 +39,30 @@ export function pdfJsRectToNorm1000(
   return [nx0, ny0, nx1, ny1];
 }
 
+/**
+ * Inverse transform: converts a normalized 0..1000 top-left bbox back into PDF
+ * coordinate space [x0, y0, x1, y1] respecting page dimensions and CropBox origin.
+ */
+export function norm1000ToPdfRect(
+  bbox: BBox,
+  viewBox: [number, number, number, number]
+): [number, number, number, number] {
+  const [vx0, vy0, vx1, vy1] = viewBox;
+  const width = vx1 - vx0 > 0 ? vx1 - vx0 : 1;
+  const height = vy1 - vy0 > 0 ? vy1 - vy0 : 1;
+  const nx0 = Math.max(0, Math.min(1000, Math.min(bbox[0], bbox[2])));
+  const nx1 = Math.max(0, Math.min(1000, Math.max(bbox[0], bbox[2])));
+  const ny0 = Math.max(0, Math.min(1000, Math.min(bbox[1], bbox[3])));
+  const ny1 = Math.max(0, Math.min(1000, Math.max(bbox[1], bbox[3])));
+
+  const x0 = vx0 + (nx0 / 1000) * width;
+  const x1 = vx0 + (nx1 / 1000) * width;
+  // Flip Y back from top-left (norm1000) to bottom-left (PDF user space)
+  const y0 = vy0 + ((1000 - ny1) / 1000) * height;
+  const y1 = vy0 + ((1000 - ny0) / 1000) * height;
+  return [x0, y0, x1, y1];
+}
+
 interface PositionedSpan {
   str: string;
   x0: number;

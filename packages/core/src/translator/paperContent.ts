@@ -1,4 +1,5 @@
-import type { PaperContext, SourceBlock } from '../types.js';
+import type { CoverPageDecision, PaperContext, SourceBlock } from '../types.js';
+import { detectCoverPages } from './coverPage.js';
 
 const REFERENCES = /^(?:(?:\d+(?:\.\d+)*|[ivxlcdm]+)[.)]?\s+)?(?:references(?: cited)?|literature cited|works cited|bibliography|références(?: bibliographiques)?|bibliographie|referencias(?: bibliográficas)?|referências|literaturverzeichnis|参考文献|參考文獻|引用文献|参考资料)\s*[:：.]?$/i;
 const BODY_START = /^(?:(?:\d+|[ivxlcdm]+)[.)]?\s+)?(?:(?:abstract|summary|résumé|resumen|resumo|introduction|keywords?|background)(?=\s|[:：.—-]|$)|摘\s*要|关键词|引言|绪论|緒論|要旨)/i;
@@ -18,7 +19,7 @@ function marginKey(block: SourceBlock): string | undefined {
   return edge + ':' + key;
 }
 
-function runningBlocks(blocks: SourceBlock[]): Set<SourceBlock> {
+function runningBlocks(blocks: SourceBlock[], firstContentPage: number): Set<SourceBlock> {
   const result = new Set<SourceBlock>();
   const byMargin = new Map<string, SourceBlock[]>();
   for (const b of blocks) {
@@ -37,10 +38,10 @@ function runningBlocks(blocks: SourceBlock[]): Set<SourceBlock> {
     byMargin.set(key, group);
   }
   for (const group of byMargin.values()) {
-    if (new Set(group.map(b => b.page)).size < 2) continue;
+    if (new Set(group.map((b) => b.page)).size < 2) continue;
     for (const b of group) {
       // A full article title may also be used as the short running title.
-      if (b.page === 0 && b.type === 'heading' && (b.level === 1 || b.bbox![1] >= 55)) continue;
+      if (b.page === firstContentPage && b.type === 'heading' && (b.level === 1 || b.bbox![1] >= 55)) continue;
       result.add(b);
     }
   }
@@ -54,11 +55,11 @@ function looksLikeByline(src: string, nearAffiliation: boolean): boolean {
   if (marks && (nearAffiliation || (marks.length > 1 && /[,，、]/.test(src)))) return true;
   const names = src.split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
   if (names.length < 2 && !nearAffiliation) return false;
-  return names.length > 0 && names.every(name => {
+  return names.length > 0 && names.every((name) => {
     if (/^[\p{Script=Han}]{2,5}$/u.test(name)) return true;
     const parts = name.trim().split(/\s+/);
     return parts.length >= 2 && parts.length <= 6 &&
-      parts.every(p => /^(?:\p{Lu}[\p{L}.'’\-]*|van|de|der|von|da|del|di)$/u.test(p));
+      parts.every((p) => /^(?:\p{Lu}[\p{L}.'’\-]*|van|de|der|von|da|del|di)$/u.test(p));
   });
 }
 
@@ -73,7 +74,7 @@ function affiliation(src: string): boolean {
 function startsBibliography(blocks: SourceBlock[], index: number): boolean {
   const text = blocks[index].src;
   if (!/^(?:[-*]\s*)?(?:\[\s*1\s*\]|1[.)]\s)/.test(text)) return false;
-  const excerpt = blocks.slice(index, index + 5).map(b => b.src).join('\n').slice(0, 2400);
+  const excerpt = blocks.slice(index, index + 5).map((b) => b.src).join('\n').slice(0, 2400);
   const second = excerpt.search(/(?:\n|[.)]\s+)(?:[-*]\s*)?(?:\[\s*2\s*\]|2[.)]\s)/);
   if (second < 0) return false;
   const firstEntry = excerpt.slice(0, second);
@@ -83,7 +84,7 @@ function startsBibliography(blocks: SourceBlock[], index: number): boolean {
     publication.test(firstEntry) && publication.test(excerpt.slice(second));
 }
 
-function identifyPreserved(blocks: SourceBlock[]): Set<SourceBlock> {
+function identifyPreserved(blocks: SourceBlock[], firstContentPage: number): Set<SourceBlock> {
   const keep = new Set<SourceBlock>();
   let front = true;
   let bibliography = false;
@@ -101,7 +102,7 @@ function identifyPreserved(blocks: SourceBlock[]): Set<SourceBlock> {
       keep.add(b);
       continue;
     }
-    if (b.page !== 0 || i >= 20 || BODY_START.test(text) ||
+    if (b.page !== firstContentPage || i >= 20 || BODY_START.test(text) ||
         /(?:\babstract\b|摘要|关键词|要旨)\s*[:：.—-]/i.test(text)) front = false;
     if (!front) continue;
     if (b.type === 'heading') {
@@ -120,19 +121,52 @@ function identifyPreserved(blocks: SourceBlock[]): Set<SourceBlock> {
   return keep;
 }
 
-export function planTranslation(blocks: SourceBlock[], filter = true) {
-  const running = filter ? runningBlocks(blocks) : new Set<SourceBlock>();
-  const visible = blocks.filter(b => !running.has(b));
-  const preserved = filter ? identifyPreserved(visible)
-    : new Set(visible.filter(b => b.type === 'equation' || b.type === 'code'));
-  return { visible, preserved, pending: visible.filter(b => !preserved.has(b)) };
+export interface TranslationPlanOptions {
+  filterNonContent?: boolean;
+  filterCoverPage?: boolean;
+}
+
+export interface TranslationPlan {
+  visible: SourceBlock[];
+  preserved: Set<SourceBlock>;
+  pending: SourceBlock[];
+  skippedCoverPages: CoverPageDecision[];
+}
+
+export function planTranslation(
+  blocks: SourceBlock[],
+  filter: boolean | TranslationPlanOptions = true
+): TranslationPlan {
+  const filterNonContent = typeof filter === 'boolean' ? filter : filter.filterNonContent ?? true;
+  const filterCoverPage = typeof filter === 'boolean' ? filter : filter.filterCoverPage ?? true;
+
+  const skippedCoverPages = filterCoverPage ? detectCoverPages(blocks) : [];
+  const skippedPageSet = new Set(skippedCoverPages.map((d) => d.page));
+  // Preserve every remaining block's original 0-based physical PDF page number (zero offset).
+  const afterCover = skippedPageSet.size > 0
+    ? blocks.filter((b) => !skippedPageSet.has(b.page))
+    : blocks;
+  const firstContentPage = afterCover[0]?.page ?? 0;
+
+  const running = filterNonContent ? runningBlocks(afterCover, firstContentPage) : new Set<SourceBlock>();
+  const visible = afterCover.filter((b) => !running.has(b));
+  const visibleFirstPage = visible[0]?.page ?? firstContentPage;
+  const preserved = filterNonContent
+    ? identifyPreserved(visible, visibleFirstPage)
+    : new Set(visible.filter((b) => b.type === 'equation' || b.type === 'code'));
+  return {
+    visible,
+    preserved,
+    pending: visible.filter((b) => !preserved.has(b)),
+    skippedCoverPages,
+  };
 }
 
 export function paperContext(paper: PaperContext | undefined, pending: SourceBlock[]): PaperContext {
   const clean = (value?: string) => value?.replace(/<\/?(?:i|em|sup|sub|b|strong)>/gi, '')
     .replace(/\s+/g, ' ').trim().slice(0, 360);
   const first = pending[0];
-  const inferred = first?.page === 0 && first.type === 'heading' && !BODY_START.test(first.src)
+  const inferred = first && first.page <= 1 && first.type === 'heading' && !BODY_START.test(first.src)
     ? first.src : undefined;
   return { title: clean(paper?.title) || clean(inferred), journal: clean(paper?.journal) };
 }

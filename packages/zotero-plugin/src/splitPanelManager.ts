@@ -1,7 +1,8 @@
-import type { ProgressEvent, TranslatedBlock, ZmtDocument } from '@zmt/core';
+import type { PdfJumpTarget, ProgressEvent, TranslatedBlock, ZmtDocument } from '@zmt/core';
 import {
   MarkdownPanelView,
   removeGlobalFontStyles,
+  type AgentPromptReadyInfo,
   type PanelViewCallbacks,
   type StepStage,
 } from './markdownPanelView';
@@ -15,12 +16,15 @@ const MIN_PANE_WIDTH = 240;
 export interface SplitPanelCallbacks {
   onRetranslate(tabID: string, refreshParse?: boolean): void;
   onStartTranslate(tabID: string): void;
+  onCopyAgentPrompt(tabID: string, refreshParse?: boolean): void;
+  onRefreshTranslation(tabID: string): void;
+  onOpenDirectory(tabID: string): void;
   onCancel(tabID: string): void;
   onOpenFile(tabID: string): void;
   onOpenSettings(): void;
   onClose(tabID: string): void;
   onToggleFollow(tabID: string, enabled: boolean): void;
-  onJumpToPage(tabID: string, pageIndex: number): void;
+  onJumpToBlock(tabID: string, target: PdfJumpTarget): void;
 }
 
 type SavedProp = [string, string];
@@ -196,12 +200,15 @@ export class SplitPanelManager {
     const viewCallbacks: PanelViewCallbacks = {
       onRetranslate: (refreshParse) => this.callbacks.onRetranslate(tabID, refreshParse),
       onStartTranslate: () => this.callbacks.onStartTranslate(tabID),
+      onCopyAgentPrompt: (refreshParse) => this.callbacks.onCopyAgentPrompt(tabID, refreshParse),
+      onRefreshTranslation: () => this.callbacks.onRefreshTranslation(tabID),
+      onOpenDirectory: () => this.callbacks.onOpenDirectory(tabID),
       onCancel: () => this.callbacks.onCancel(tabID),
       onOpenFile: () => this.callbacks.onOpenFile(tabID),
       onOpenSettings: () => this.callbacks.onOpenSettings(),
       onClose: () => this.callbacks.onClose(tabID),
       onToggleFollow: (enabled) => this.callbacks.onToggleFollow(tabID, enabled),
-      onJumpToPage: (pageIndex) => this.callbacks.onJumpToPage(tabID, pageIndex),
+      onJumpToBlock: (target) => this.callbacks.onJumpToBlock(tabID, target),
     };
     const view = new MarkdownPanelView(panelHost, viewCallbacks);
 
@@ -442,7 +449,11 @@ export class SplitPanelManager {
       event.stage === 'parsing' || event.stage === 'translating' || event.stage === 'saving' || event.stage === 'done'
         ? event.stage
         : 'saving';
-    view.setStep(stage, event.message, event.current, event.total);
+    if (event.ephemeral) {
+      view.setStep(stage, event.message, event.current, event.total, true);
+    } else {
+      view.setStep(stage, event.message, event.current, event.total);
+    }
     if (event.partialBlocks?.length && !session.previewFailed) {
       try {
         view.showPartialBlocks(event.partialBlocks);
@@ -460,6 +471,14 @@ export class SplitPanelManager {
 
   public showNotice(tabID: string, message: string): void {
     this.sessions.get(tabID)?.view.showNotice(message);
+  }
+
+  public showAgentPromptReady(tabID: string, info: AgentPromptReadyInfo): void {
+    this.sessions.get(tabID)?.view.showAgentPromptReady(info);
+  }
+
+  public hideAgentPromptReady(tabID: string): void {
+    this.sessions.get(tabID)?.view.hideAgentPromptReady();
   }
 
   public highlightBlock(tabID: string, blockId: string): void {

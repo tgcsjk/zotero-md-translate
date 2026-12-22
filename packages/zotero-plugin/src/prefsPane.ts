@@ -1,7 +1,27 @@
-import { getPref, PREF_DEFAULTS, PREF_PREFIX, setPref, type PrefKey } from './prefs';
+import {
+  DEFAULT_AGENT_PROMPT_TEMPLATE,
+  getProviderPreset,
+  inferProviderFromBaseUrl,
+  isLlmProviderId,
+  type LlmProviderId,
+} from '@zmt/core';
+import {
+  clampTimeoutSec,
+  getPref,
+  getProviderProfiles,
+  PREF_DEFAULTS,
+  PREF_PREFIX,
+  resolveEffectiveProvider,
+  saveProviderProfiles,
+  setPref,
+  type LlmProviderProfileMap,
+  type PrefKey,
+} from './prefs';
 import { clearMinerUCache } from './mineruCache';
 
 type FormControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+
+const LLM_PROFILE_KEYS = new Set<string>(['llmProvider', 'llmBaseUrl', 'llmApiKey', 'llmModel']);
 
 function isKnownPrefKey(key: string): key is PrefKey {
   return Object.prototype.hasOwnProperty.call(PREF_DEFAULTS, key);
@@ -23,6 +43,28 @@ function showSavedStatus(doc: Document, message: string): void {
   const statusEl = doc.getElementById('zmt-save-status');
   if (!statusEl) return;
   statusEl.textContent = message;
+}
+
+function updateProviderHints(doc: Document, providerId: LlmProviderId): void {
+  const preset = getProviderPreset(providerId);
+  const modelEl = doc.getElementById('zmt-llm-model') as HTMLInputElement | null;
+  const keyEl = doc.getElementById('zmt-llm-api-key') as HTMLInputElement | null;
+  const urlEl = doc.getElementById('zmt-llm-base-url') as HTMLInputElement | null;
+  const hintEl = doc.getElementById('zmt-llm-provider-hint');
+
+  if (modelEl && preset.modelPlaceholder) {
+    modelEl.placeholder = preset.modelPlaceholder;
+  }
+  if (keyEl && preset.apiKeyPlaceholder) {
+    keyEl.placeholder = preset.apiKeyPlaceholder;
+  }
+  if (urlEl && preset.defaultBaseUrl) {
+    urlEl.placeholder = preset.defaultBaseUrl;
+  }
+  if (hintEl) {
+    const baseTip = '各厂商的 Base URL、API Key 与模型名称会按厂商独立保存在本机，切换时自动恢复。';
+    hintEl.textContent = preset.note ? `${preset.note} ${baseTip}` : baseTip;
+  }
 }
 
 function loadAndBind(doc?: Document): void {
@@ -54,13 +96,82 @@ function loadAndBind(doc?: Document): void {
     }
   }
 
+  const providerSelect = targetDoc.getElementById('zmt-llm-provider') as HTMLSelectElement | null;
+  const urlInput = targetDoc.getElementById('zmt-llm-base-url') as HTMLInputElement | null;
+  const keyInput = targetDoc.getElementById('zmt-llm-api-key') as HTMLInputElement | null;
+  const modelInput = targetDoc.getElementById('zmt-llm-model') as HTMLInputElement | null;
+  const timeoutInput = targetDoc.getElementById('zmt-llm-timeout') as HTMLInputElement | null;
+
+  const currentBaseUrl = String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim();
+  const savedProvider = getPref<string>('llmProvider', PREF_DEFAULTS.llmProvider);
+  let activeProvider: LlmProviderId = resolveEffectiveProvider(savedProvider, currentBaseUrl);
+  let profiles: LlmProviderProfileMap = getProviderProfiles();
+
+  // Seamless migration: archive existing single-provider settings if no profile saved yet
+  if (!profiles[activeProvider] && (currentBaseUrl || keyInput?.value || modelInput?.value)) {
+    profiles = {
+      ...profiles,
+      [activeProvider]: {
+        baseUrl: currentBaseUrl || getProviderPreset(activeProvider).defaultBaseUrl,
+        apiKey: String(keyInput?.value ?? '').trim(),
+        model: String(modelInput?.value ?? '').trim(),
+      },
+    };
+    saveProviderProfiles(profiles);
+  }
+
+  if (providerSelect) {
+    providerSelect.value = activeProvider;
+  }
+  updateProviderHints(targetDoc, activeProvider);
+
+  if (timeoutInput) {
+    timeoutInput.value = String(clampTimeoutSec(timeoutInput.value));
+  }
+
   // Bind listeners once per DOM instance
   if (root.dataset.zmtBound === '1') return;
   root.dataset.zmtBound = '1';
 
-  const saveControl = (el: FormControl) => {
+  const snapshotCurrentToProfile = (providerId: LlmProviderId) => {
+    profiles = {
+      ...getProviderProfiles(),
+      [providerId]: {
+        baseUrl: String(urlInput?.value ?? '').trim(),
+        apiKey: String(keyInput?.value ?? '').trim(),
+        model: String(modelInput?.value ?? '').trim(),
+      },
+    };
+    saveProviderProfiles(profiles);
+  };
+
+  const persistActiveLlmPrefs = () => {
+    setPref('llmProvider', activeProvider);
+    if (urlInput) setPref('llmBaseUrl', String(urlInput.value ?? '').trim());
+    if (keyInput) setPref('llmApiKey', String(keyInput.value ?? '').trim());
+    if (modelInput) setPref('llmModel', String(modelInput.value ?? '').trim());
+  };
+
+  const saveControl = (el: FormControl, eventType: string) => {
     const key = el.getAttribute('data-zmt-key') || '';
     if (!key || !isKnownPrefKey(key)) return;
+    if (LLM_PROFILE_KEYS.has(key)) return;
+
+    if (key === 'llmTimeoutSec') {
+      const raw = String(el.value ?? '').trim();
+      if (eventType === 'input') {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || raw === '') return;
+        setPref(key, String(clampTimeoutSec(parsed)));
+        showSavedStatus(targetDoc, '已自动保存 ✓');
+        return;
+      }
+      const clamped = String(clampTimeoutSec(raw));
+      el.value = clamped;
+      setPref(key, clamped);
+      showSavedStatus(targetDoc, '已自动保存 ✓');
+      return;
+    }
 
     const value = isCheckbox(el) ? Boolean(el.checked) : String(el.value ?? '').trim();
     setPref(key, value);
@@ -68,11 +179,80 @@ function loadAndBind(doc?: Document): void {
   };
 
   for (const el of controls) {
-    const handler = () => saveControl(el);
-    el.addEventListener('input', handler);
-    el.addEventListener('change', handler);
-    el.addEventListener('blur', handler);
-    el.addEventListener('command', handler);
+    const key = el.getAttribute('data-zmt-key') || '';
+    if (LLM_PROFILE_KEYS.has(key)) continue;
+    el.addEventListener('input', () => saveControl(el, 'input'));
+    el.addEventListener('change', () => saveControl(el, 'change'));
+    el.addEventListener('blur', () => saveControl(el, 'blur'));
+    el.addEventListener('command', () => saveControl(el, 'command'));
+  }
+
+  // Provider switching: save old provider profile -> restore target profile or fill defaults
+  if (providerSelect) {
+    const onProviderChange = () => {
+      const selected = providerSelect.value;
+      if (!isLlmProviderId(selected) || selected === activeProvider) return;
+
+      // Save current fields under the previous provider before switching away
+      snapshotCurrentToProfile(activeProvider);
+
+      activeProvider = selected;
+      const preset = getProviderPreset(selected);
+      const saved = getProviderProfiles()[selected];
+
+      const nextBaseUrl = saved?.baseUrl !== undefined ? saved.baseUrl : preset.defaultBaseUrl;
+      const nextApiKey = saved?.apiKey !== undefined ? saved.apiKey : '';
+      const nextModel = saved?.model !== undefined ? saved.model : preset.defaultModel;
+
+      // If switching to Custom with no prior saved URL, preserve the URL user just saw for quick tweaking
+      const finalBaseUrl =
+        selected === 'custom' && saved?.baseUrl === undefined && urlInput?.value.trim()
+          ? urlInput.value.trim()
+          : nextBaseUrl;
+
+      if (urlInput) urlInput.value = finalBaseUrl;
+      if (keyInput) keyInput.value = nextApiKey;
+      if (modelInput) modelInput.value = nextModel;
+
+      updateProviderHints(targetDoc, activeProvider);
+      persistActiveLlmPrefs();
+      snapshotCurrentToProfile(activeProvider);
+      showSavedStatus(targetDoc, `已切换至 ${preset.name}（本地配置已保存）✓`);
+    };
+    providerSelect.addEventListener('change', onProviderChange);
+    providerSelect.addEventListener('command', onProviderChange);
+  }
+
+  // Editing Base URL: reverse-match provider without overwriting previous preset profile
+  if (urlInput) {
+    const onUrlEdit = () => {
+      const newUrl = String(urlInput.value ?? '').trim();
+      const inferred = inferProviderFromBaseUrl(newUrl);
+      if (inferred !== activeProvider) {
+        activeProvider = inferred;
+        if (providerSelect) providerSelect.value = activeProvider;
+        updateProviderHints(targetDoc, activeProvider);
+      }
+      persistActiveLlmPrefs();
+      snapshotCurrentToProfile(activeProvider);
+      showSavedStatus(targetDoc, '已自动保存 ✓');
+    };
+    urlInput.addEventListener('input', onUrlEdit);
+    urlInput.addEventListener('change', onUrlEdit);
+    urlInput.addEventListener('blur', onUrlEdit);
+  }
+
+  // Editing API Key or Model Name: save to both active prefs and active provider profile
+  for (const el of [keyInput, modelInput]) {
+    if (!el) continue;
+    const onFieldEdit = () => {
+      persistActiveLlmPrefs();
+      snapshotCurrentToProfile(activeProvider);
+      showSavedStatus(targetDoc, '已自动保存 ✓');
+    };
+    el.addEventListener('input', onFieldEdit);
+    el.addEventListener('change', onFieldEdit);
+    el.addEventListener('blur', onFieldEdit);
   }
 
   const clearCache = targetDoc.getElementById('zmt-clear-mineru-cache') as HTMLButtonElement | null;
@@ -89,6 +269,24 @@ function loadAndBind(doc?: Document): void {
       } finally {
         clearCache.disabled = false;
       }
+    });
+  }
+
+  const agentTemplateEl = targetDoc.getElementById('zmt-agent-prompt-template') as HTMLTextAreaElement | null;
+  const loadDefaultTemplateBtn = targetDoc.getElementById('zmt-load-default-agent-prompt') as HTMLButtonElement | null;
+  const resetTemplateBtn = targetDoc.getElementById('zmt-reset-agent-prompt') as HTMLButtonElement | null;
+  if (agentTemplateEl && loadDefaultTemplateBtn) {
+    loadDefaultTemplateBtn.addEventListener('click', () => {
+      agentTemplateEl.value = DEFAULT_AGENT_PROMPT_TEMPLATE;
+      setPref('agentPromptTemplate', DEFAULT_AGENT_PROMPT_TEMPLATE);
+      showSavedStatus(targetDoc, '已载入默认 Agent 模板 ✓');
+    });
+  }
+  if (agentTemplateEl && resetTemplateBtn) {
+    resetTemplateBtn.addEventListener('click', () => {
+      agentTemplateEl.value = '';
+      setPref('agentPromptTemplate', '');
+      showSavedStatus(targetDoc, '已恢复默认 Agent 模板 ✓');
     });
   }
 

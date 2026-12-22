@@ -180,3 +180,155 @@ export function matchSelectionToBlock(
 
   return best && best.score >= MIN_SCORE ? best : null;
 }
+
+export interface PageSpanItem {
+  text: string;
+  bbox: BBox;
+}
+
+function unionBBox(items: readonly PageSpanItem[], startIdx: number, endIdx: number): BBox {
+  let x0 = 1000;
+  let y0 = 1000;
+  let x1 = 0;
+  let y1 = 0;
+  for (let i = startIdx; i <= endIdx; i++) {
+    const b = items[i].bbox;
+    if (b[0] < x0) x0 = b[0];
+    if (b[1] < y0) y0 = b[1];
+    if (b[2] > x1) x1 = b[2];
+    if (b[3] > y1) y1 = b[3];
+  }
+  return [x0, y0, x1, y1];
+}
+
+/**
+ * Matches a source paragraph string against positioned text spans extracted
+ * from a PDF page (Tier 2/3 fallback when `bbox` is missing from metadata).
+ */
+export function matchTextToPageSpans(
+  srcText: string,
+  spans: readonly PageSpanItem[]
+): { bbox: BBox; score: number } | null {
+  const targetNorm = normalizeText(srcText);
+  if (!targetNorm || spans.length === 0) return null;
+
+  // Build normalized concatenated page string with character offsets back to span indices
+  const parts: string[] = [];
+  const spanRanges: Array<{ start: number; end: number; idx: number }> = [];
+  let cursor = 0;
+
+  for (let i = 0; i < spans.length; i++) {
+    const norm = normalizeText(spans[i].text);
+    if (!norm) continue;
+    if (cursor > 0) {
+      parts.push(' ');
+      cursor += 1;
+    }
+    const start = cursor;
+    parts.push(norm);
+    cursor += norm.length;
+    spanRanges.push({ start, end: cursor, idx: i });
+  }
+  if (spanRanges.length === 0) return null;
+
+  const pageNorm = parts.join('');
+  const findSpanBounds = (charStart: number, charEnd: number): { first: number; last: number } | null => {
+    let first = -1;
+    let last = -1;
+    for (const r of spanRanges) {
+      if (r.end > charStart && r.start < charEnd) {
+        if (first < 0) first = r.idx;
+        last = r.idx;
+      }
+    }
+    return first >= 0 ? { first, last } : null;
+  };
+
+  // Fast path: direct substring match (full paragraph or distinctive leading slice)
+  const directIdx = pageNorm.indexOf(targetNorm);
+  if (directIdx >= 0) {
+    const bounds = findSpanBounds(directIdx, directIdx + targetNorm.length);
+    if (bounds) {
+      return { bbox: unionBBox(spans, bounds.first, bounds.last), score: 1.0 };
+    }
+  }
+
+  if (targetNorm.length >= 24) {
+    const probeLen = Math.min(48, targetNorm.length);
+    const leadIdx = pageNorm.indexOf(targetNorm.slice(0, probeLen));
+    if (leadIdx >= 0) {
+      const approxEnd = Math.min(pageNorm.length, leadIdx + Math.round(targetNorm.length * 1.1));
+      const bounds = findSpanBounds(leadIdx, approxEnd);
+      if (bounds) {
+        return { bbox: unionBBox(spans, bounds.first, bounds.last), score: 0.92 };
+      }
+    }
+  }
+
+  // Sliding-window fuzzy fallback using trigram + Dice similarity
+  const MIN_MATCH_SCORE = 0.42;
+  const targetLen = Math.max(12, targetNorm.length);
+  const windowChars = Math.min(pageNorm.length, Math.round(targetLen * 1.15));
+  const step = Math.max(20, Math.round(windowChars * 0.25));
+
+  // If the entire page is shorter than the window, score it as a whole
+  if (pageNorm.length <= windowChars) {
+    const score = computeTextMatchScore(targetNorm, pageNorm);
+    if (score >= MIN_MATCH_SCORE) {
+      const bounds = findSpanBounds(0, pageNorm.length);
+      if (bounds) return { bbox: unionBBox(spans, bounds.first, bounds.last), score };
+    }
+    return null;
+  }
+
+  let bestScore = 0;
+  let bestStart = 0;
+  let bestEnd = 0;
+  for (let start = 0; start < pageNorm.length; start += step) {
+    const end = Math.min(pageNorm.length, start + windowChars);
+    const slice = pageNorm.slice(start, end);
+    const score = computeTextMatchScore(targetNorm, slice);
+    if (score > bestScore) {
+      bestScore = score;
+      bestStart = start;
+      bestEnd = end;
+    }
+    if (end >= pageNorm.length) break;
+  }
+
+  if (bestScore < MIN_MATCH_SCORE) return null;
+
+  // Refine start/end by checking smaller window offsets around the best hit
+  const refineRadius = step;
+  const fineStep = Math.max(8, Math.round(step / 4));
+  let refinedStart = bestStart;
+  let refinedEnd = bestEnd;
+  const targetWords = targetNorm.split(' ').filter((w) => w.length >= 3);
+  if (targetWords.length >= 2) {
+    const searchRegion = pageNorm.slice(Math.max(0, bestStart - refineRadius), bestEnd);
+    const baseOffset = Math.max(0, bestStart - refineRadius);
+    const firstWordPos = searchRegion.indexOf(targetWords[0]);
+    if (firstWordPos >= 0) {
+      refinedStart = baseOffset + firstWordPos;
+    }
+    const lastWord = targetWords[targetWords.length - 1];
+    const lastWordPos = searchRegion.lastIndexOf(lastWord);
+    if (lastWordPos >= 0 && baseOffset + lastWordPos + lastWord.length > refinedStart) {
+      refinedEnd = baseOffset + lastWordPos + lastWord.length;
+    }
+  } else {
+    for (let s = Math.max(0, bestStart - refineRadius); s <= Math.min(pageNorm.length - fineStep, bestStart + refineRadius); s += fineStep) {
+      const e = Math.min(pageNorm.length, s + windowChars);
+      const sc = computeTextMatchScore(targetNorm, pageNorm.slice(s, e));
+      if (sc > bestScore) {
+        bestScore = sc;
+        refinedStart = s;
+        refinedEnd = e;
+      }
+    }
+  }
+
+  const bounds = findSpanBounds(refinedStart, refinedEnd);
+  if (!bounds) return null;
+  return { bbox: unionBBox(spans, bounds.first, bounds.last), score: bestScore };
+}

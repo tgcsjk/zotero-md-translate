@@ -33,6 +33,8 @@ describe('Zotero XHTML panel', () => {
     ['A\u000bB', 'A\u000bB'],
     ['公式 $x^2$', 'class="katex"'],
     ['| A | B |\n|---|---|\n| 1 | 2 |', '<table>'],
+    ['Alice<sup>1,2,*</sup> 与 H<sub>2</sub>O', '<sup>1,2,*</sup> 与 H<sub>2</sub>O'],
+    ['<sup onclick="alert(1)">1</sup>', '&lt;sup onclick=&quot;alert(1)&quot;&gt;1&lt;/sup&gt;'],
     ['<script>alert(1)</script>', '&lt;script&gt;'],
   ])('parses generated HTML in an inert template for %j', (markdown, expected) => {
     const { article, template, createElement, importNode } = makeXhtmlHost();
