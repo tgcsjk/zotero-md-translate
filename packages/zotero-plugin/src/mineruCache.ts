@@ -53,6 +53,25 @@ function validBlocks(blocks: unknown): blocks is SourceBlock[] {
   );
 }
 
+export async function readCachedMinerUBlocks(
+  cfg: PluginConfig,
+  pdfBytes: Uint8Array
+): Promise<SourceBlock[] | null> {
+  if (!cfg.cacheMinerU || !pdfBytes || pdfBytes.byteLength === 0) return null;
+  try {
+    const key = await cacheKey(pdfBytes, cfg);
+    const file = PathUtils.join(cacheDirectory(), 'mineru-v' + VERSION + '-' + key + '.json');
+    if (!(await IOUtils.exists(file))) return null;
+    const entry = JSON.parse(await IOUtils.readUTF8(file));
+    if (entry?.version === VERSION && entry.key === key && validBlocks(entry.blocks)) {
+      return entry.blocks;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function parseWithMinerUCache(
   cfg: PluginConfig,
   input: ParsePdfInput,

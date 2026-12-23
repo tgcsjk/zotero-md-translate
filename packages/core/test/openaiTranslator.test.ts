@@ -149,4 +149,95 @@ describe('OpenAITranslator', () => {
       'https://api.deepseek.com/v1/chat/completions'
     );
   });
+
+  it('retranslates selected blocks using original src with before/after context and supports polishMode', async () => {
+    const capturedBodies: string[] = [];
+    const mockFetch: HttpFetch = vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      capturedBodies.push(body.messages[1].content);
+      const reply =
+        capturedBodies.length === 1
+          ? '{"b5": "准确的新译文。"}'
+          : '{"b9": "润色后的中文。"}';
+      return Response.json({ choices: [{ message: { content: reply } }] });
+    });
+
+    const translator = new OpenAITranslator({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      fetchImpl: mockFetch,
+    });
+
+    const res = await translator.retranslateBlocks(
+      [{ id: 'b5', page: 1, type: 'text', src: 'Original English sentence.' }],
+      {
+        paper: { title: 'Chiral Superconductivity', journal: 'Nature' },
+        beforeContext: [{ src: 'Previous EN.', translated: '前文译文。' }],
+        afterContext: [{ src: 'Following EN.', translated: '后文译文。' }],
+      }
+    );
+    expect(res).toEqual({ b5: '准确的新译文。' });
+    expect(capturedBodies[0]).toContain('Previous EN.');
+    expect(capturedBodies[0]).toContain('Following EN.');
+    expect(capturedBodies[0]).toContain('Original English sentence.');
+
+    const polished = await translator.retranslateBlocks(
+      [{ id: 'b9', page: 2, type: 'text', src: '生硬的中文句子。' }],
+      { polishMode: true }
+    );
+    expect(polished).toEqual({ b9: '润色后的中文。' });
+    expect(capturedBodies[1]).toContain('待润色段落');
+  });
+
+  it('repairs broken KaTeX formulas in single-math and raw-snippet modes with retry metadata', async () => {
+    const captured: Array<{ sys: string; user: string; temp?: number }> = [];
+    const mockFetch: HttpFetch = vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        temperature?: number;
+        messages: Array<{ role: string; content: string }>;
+      };
+      captured.push({
+        sys: body.messages[0].content,
+        user: body.messages[1].content,
+        temp: body.temperature,
+      });
+      const reply =
+        captured.length === 1
+          ? '{"fixedTex": "\\\\vec{\\\\pi} - \\\\vec{k}"}'
+          : '{"fixedSnippet": "动量 $p$ 满足条件"}';
+      return Response.json({ choices: [{ message: { content: reply } }] });
+    });
+
+    const translator = new OpenAITranslator({
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      fetchImpl: mockFetch,
+    });
+
+    const single = await translator.repairFormula({
+      mode: 'single-math',
+      displayMode: 'inline',
+      brokenTex: '\\Vec{\\pi} - \\Vec{k}',
+      errorMessage: 'Undefined control sequence: \\Vec',
+      paragraphMarkdown: '考虑动量 $\\Vec{\\pi} - \\Vec{k}$。',
+      sourceParagraph: 'Consider momentum $\\vec{\\pi} - \\vec{k}$.',
+      previousAttempt: { fixed: '\\Vec{\\pi}', validationError: 'Undefined control sequence: \\Vec' },
+    });
+    expect(single.fixed).toBe('\\vec{\\pi} - \\vec{k}');
+    expect(captured[0].temp).toBe(0.1);
+    expect(captured[0].user).toContain('Undefined control sequence: \\Vec');
+    expect(captured[0].user).toContain('上一次修复尝试');
+
+    const snippet = await translator.repairFormula({
+      mode: 'raw-snippet',
+      brokenTex: '动量 $ p $ 满足条件',
+      paragraphMarkdown: '动量 $ p $ 满足条件。',
+    });
+    expect(snippet.fixed).toBe('动量 $p$ 满足条件');
+    expect(captured[1].sys).toContain('fixedSnippet');
+  });
 });

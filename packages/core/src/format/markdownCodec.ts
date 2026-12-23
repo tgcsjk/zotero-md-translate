@@ -6,7 +6,7 @@ import type {
   ZmtMetaBlock,
 } from '../types.js';
 
-const MAX_SRC_LEN = 2400;
+const MAX_SRC_LEN = 3600;
 const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)((?:\s+(?:p=?\d+|keep))*)\s*-->\s*$/gm;
 const META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)\r?\n?\s*-->\s*$/;
 
@@ -332,4 +332,59 @@ export function parseZmtMarkdown(markdown: string): ZmtDocument {
     blocks,
     markdown,
   };
+}
+
+/**
+ * Surgically replaces a single anchored block (`<!-- zt:<blockId> -->`) inside a `.zh.md`
+ * string while preserving every other block, anchor, manual edit, and the trailing
+ * `<!-- zt-meta:v1 ... -->` metadata comment byte-for-byte.
+ * Returns `null` when the target anchor does not exist or the replacement content is empty.
+ */
+export function replaceBlockInZmtMarkdown(
+  markdown: string,
+  blockId: string,
+  updatedBlock: Pick<TranslatedBlock, 'id' | 'type' | 'level' | 'translated'>
+): string | null {
+  const formatted = formatBlockMarkdown({
+    ...updatedBlock,
+    page: 0,
+    src: '',
+  } as TranslatedBlock);
+  if (!formatted) return null;
+
+  const metaMatch = markdown.match(META_COMMENT_RE);
+  const bodyPart = metaMatch && metaMatch.index !== undefined ? markdown.slice(0, metaMatch.index) : markdown;
+  const metaSuffix = metaMatch && metaMatch.index !== undefined ? markdown.slice(metaMatch.index) : '';
+
+  BLOCK_ANCHOR_RE.lastIndex = 0;
+  const anchors: Array<{ id: string; flags: string; start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = BLOCK_ANCHOR_RE.exec(bodyPart)) !== null) {
+    anchors.push({
+      id: match[1],
+      flags: match[2] || '',
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+
+  const targetIdx = anchors.findIndex((a) => a.id === blockId);
+  if (targetIdx === -1) return null;
+
+  const target = anchors[targetIdx];
+  const sectionEnd = targetIdx + 1 < anchors.length ? anchors[targetIdx + 1].start : bodyPart.length;
+
+  // Preserve non-`keep` flags such as `p=2`, drop `keep` since the user explicitly updated this block
+  const keptFlags = target.flags
+    .trim()
+    .split(/\s+/)
+    .filter((f) => f && f.toLowerCase() !== 'keep');
+  const anchorLine = keptFlags.length > 0
+    ? `<!-- zt:${blockId} ${keptFlags.join(' ')} -->`
+    : `<!-- zt:${blockId} -->`;
+
+  const hasFollowing = targetIdx + 1 < anchors.length || metaSuffix.length > 0;
+  const replacement = `${anchorLine}\n${formatted}${hasFollowing ? '\n\n' : '\n'}`;
+
+  return bodyPart.slice(0, target.start) + replacement + bodyPart.slice(sectionEnd) + metaSuffix;
 }

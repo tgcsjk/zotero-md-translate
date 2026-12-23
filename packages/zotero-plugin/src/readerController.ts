@@ -6,12 +6,19 @@ import {
   normalizeMinerUBaseUrl,
   OpenAITranslator,
   pdfJsRectToNorm1000,
+  planTranslation,
   providerRequiresApiKey,
   renderAgentPrompt,
+  replaceMathSpanInBlock,
+  replaceRawFormulaSnippetInBlock,
   resolveChatCompletionsUrl,
+  sanitizeRepairedTex,
+  scanMarkdownMathSpans,
   translatePdfToZmtDocument,
   type BBox,
+  type BlockContextPair,
   type SourceBlock,
+  type TranslatedBlock,
   type ZmtDocument,
 } from '@zmt/core';
 import {
@@ -21,12 +28,20 @@ import {
   syncExternalTranslation,
   writeAgentTaskFiles,
 } from './agentWorkflow';
-import { getPaperContext, getPdfContext, resolvePdfItem, saveTranslation } from './attachmentStore';
+import {
+  getPaperContext,
+  getPdfContext,
+  patchTranslationBlock,
+  resolvePdfItem,
+  saveTranslation,
+} from './attachmentStore';
 import { writeTextToClipboard } from './clipboard';
+import { validateKatexFormula, type FormulaRepairTarget } from './markdownPanelView';
+import { readCachedMinerUBlocks } from './mineruCache';
 import { createMinerUParser } from './mineruDownload';
 import { extractBlocksFromReader } from './pdfjsExtractor';
 import { getReaderPageViewBox, PdfLocator } from './pdfLocator';
-import { getPluginConfig, setPref } from './prefs';
+import { getPluginConfig, setPref, type PluginConfig } from './prefs';
 import {
   createAbortController,
   safeClearTimeout,
@@ -54,6 +69,9 @@ export class ReaderController {
   private readonly pdfLocator = new PdfLocator();
   private readonly docsByTab = new Map<string, { doc: ZmtDocument; filePath: string; title: string }>();
   private readonly activeJobs = new Map<string, CompatAbortController>();
+  private readonly blockJobs = new Map<string, CompatAbortController>();
+  private readonly undoSnapshots = new Map<string, { previousTranslated: string; label: string }>();
+  private readonly writeQueues = new Map<string, Promise<void>>();
   private readonly mouseUpCleanups = new Map<string, () => void>();
   private readonly toolbarMenuCleanups = new Map<string, () => void>();
   private readonly agentWatchers = new Map<string, () => void>();
@@ -107,6 +125,7 @@ export class ReaderController {
       onOpenSettings,
       onClose: (tabID) => {
         this.clearAgentWatcher(tabID);
+        this.clearTabBlockState(tabID);
         this.pdfLocator.clearTab(tabID);
         this.splitManager.close(tabID);
       },
@@ -122,7 +141,683 @@ export class ReaderController {
           void this.pdfLocator.jumpToBlock(reader, target);
         }
       },
+      onRetranslateBlocks: (tabID, blockIds) => {
+        void this.retranslateSelectedBlocks(tabID, blockIds);
+      },
+      onRepairFormula: (tabID, target) => {
+        void this.repairFormulaForBlock(tabID, target);
+      },
+      onUndoBlockChange: (tabID, blockId) => {
+        void this.undoBlockChange(tabID, blockId);
+      },
+      canUndoBlock: (tabID, blockId) => this.undoSnapshots.has(this.blockKey(tabID, blockId)),
+      isBlockBusy: (tabID, blockId) => this.blockJobs.has(this.blockKey(tabID, blockId)),
     });
+  }
+
+  private blockKey(tabID: string, blockId: string): string {
+    return `${tabID}:${blockId}`;
+  }
+
+  private clearTabBlockState(tabID: string): void {
+    const prefix = `${tabID}:`;
+    for (const [key, controller] of Array.from(this.blockJobs.entries())) {
+      if (key.startsWith(prefix)) {
+        controller.abort();
+        this.blockJobs.delete(key);
+      }
+    }
+    for (const key of Array.from(this.undoSnapshots.keys())) {
+      if (key.startsWith(prefix)) {
+        this.undoSnapshots.delete(key);
+      }
+    }
+    this.writeQueues.delete(tabID);
+  }
+
+  private createTranslator(cfg: PluginConfig): OpenAITranslator {
+    return new OpenAITranslator({
+      provider: cfg.llmProvider,
+      baseUrl: cfg.llmBaseUrl,
+      apiKey: cfg.llmApiKey,
+      model: cfg.llmModel,
+      targetLang: cfg.targetLang,
+      reasoningEffort: cfg.reasoningEffort,
+      timeoutMs: cfg.llmTimeoutSec * 1000,
+      stream: true,
+      translationPrompt: cfg.translationPrompt,
+      filterNonContent: cfg.filterNonContent,
+      filterCoverPage: cfg.filterCoverPage,
+      translationMode: cfg.translationMode,
+      fetchImpl: zoteroFetch,
+      sleepImpl: safeSleep,
+      setTimeoutImpl: safeSetTimeout,
+      clearTimeoutImpl: safeClearTimeout,
+      createAbortControllerImpl: createAbortController,
+    });
+  }
+
+  private enqueueTabWrite(tabID: string, task: () => Promise<void>): Promise<void> {
+    const prev = this.writeQueues.get(tabID) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(task);
+    this.writeQueues.set(tabID, next);
+    return next;
+  }
+
+  private async resolveFullSourceForBlocks(
+    pdfItem: ZoteroItemLike,
+    reader: ZoteroReaderLike | undefined,
+    cfg: PluginConfig,
+    doc: ZmtDocument,
+    blockIds: string[]
+  ): Promise<{ resolvedSrcById: Map<string, string>; fallbackPolishIds: Set<string> }> {
+    const resolvedSrcById = new Map<string, string>();
+    const fallbackPolishIds = new Set<string>();
+    const needsLookup: TranslatedBlock[] = [];
+
+    for (const id of blockIds) {
+      const b = doc.blocks.find((x) => x.id === id);
+      if (!b) continue;
+      const src = (b.src ?? '').trim();
+      const maybeTruncated = src.length >= 1550 && !/[.!?。！？$)\]”’"']\s*$/.test(src);
+      if (src && !maybeTruncated) {
+        resolvedSrcById.set(id, src);
+      } else {
+        needsLookup.push(b);
+      }
+    }
+
+    if (needsLookup.length === 0) {
+      return { resolvedSrcById, fallbackPolishIds };
+    }
+
+    // Tier 2: Read-only lookup from local MinerU cache (zero cloud upload!)
+    try {
+      const ctx = await getPdfContext(pdfItem);
+      if (ctx.pdfPath && (await IOUtils.exists(ctx.pdfPath))) {
+        const pdfBytes = toLocalUint8Array(await IOUtils.read(ctx.pdfPath));
+        const cachedRaw = pdfBytes && pdfBytes.byteLength > 0
+          ? await readCachedMinerUBlocks(cfg, pdfBytes)
+          : null;
+        if (cachedRaw && cachedRaw.length > 0) {
+          const planned = planTranslation(cachedRaw, {
+            filterNonContent: cfg.filterNonContent,
+            filterCoverPage: cfg.filterCoverPage,
+          }).visible;
+          const byId = new Map(planned.map((sb) => [sb.id, sb]));
+          const fakeMeta = {
+            version: 1 as const,
+            coordSpace: 'norm1000' as const,
+            createdAt: '',
+            blocks: planned.map((sb) => ({
+              id: sb.id,
+              page: sb.page,
+              type: sb.type,
+              bbox: sb.bbox,
+              src: sb.src,
+            })),
+          };
+          for (const b of needsLookup) {
+            const direct = byId.get(b.id);
+            if (direct && direct.src.trim().length > (b.src ?? '').trim().length) {
+              resolvedSrcById.set(b.id, direct.src.trim());
+              continue;
+            }
+            if (direct?.src.trim()) {
+              resolvedSrcById.set(b.id, direct.src.trim());
+              continue;
+            }
+            if (b.bbox || (b.src ?? '').trim()) {
+              const hit = matchSelectionToBlock(fakeMeta, {
+                pageIndex: b.page,
+                text: (b.src ?? '').trim(),
+                rects: b.bbox ? [b.bbox] : undefined,
+              });
+              const matched = hit ? byId.get(hit.blockId) : undefined;
+              if (matched?.src.trim()) {
+                resolvedSrcById.set(b.id, matched.src.trim());
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Cache lookup is best-effort only
+    }
+
+    // Tier 3: PDF.js page-local fallback if still missing original text completely
+    const stillMissing = needsLookup.filter(
+      (b) => !resolvedSrcById.has(b.id) && !(b.src ?? '').trim()
+    );
+    if (stillMissing.length > 0 && reader) {
+      try {
+        const pdfBlocks = await extractBlocksFromReader(reader);
+        const fakeMeta = {
+          version: 1 as const,
+          coordSpace: 'norm1000' as const,
+          createdAt: '',
+          blocks: pdfBlocks.map((sb) => ({
+            id: sb.id,
+            page: sb.page,
+            type: sb.type,
+            bbox: sb.bbox,
+            src: sb.src,
+          })),
+        };
+        const byId = new Map(pdfBlocks.map((sb) => [sb.id, sb]));
+        for (const b of stillMissing) {
+          if (!b.bbox) continue;
+          const hit = matchSelectionToBlock(fakeMeta, {
+            pageIndex: b.page,
+            text: '',
+            rects: [b.bbox],
+          });
+          const matched = hit && hit.iouScore >= 0.45 ? byId.get(hit.blockId) : undefined;
+          if (matched?.src.trim()) {
+            resolvedSrcById.set(b.id, matched.src.trim());
+          }
+        }
+      } catch {
+        // Fallback silently to polish mode below
+      }
+    }
+
+    // Keep existing (possibly truncated) src if present, else mark polish mode
+    for (const b of needsLookup) {
+      if (resolvedSrcById.has(b.id)) continue;
+      const existingSrc = (b.src ?? '').trim();
+      if (existingSrc) {
+        resolvedSrcById.set(b.id, existingSrc);
+      } else {
+        fallbackPolishIds.add(b.id);
+      }
+    }
+
+    return { resolvedSrcById, fallbackPolishIds };
+  }
+
+  private async persistBlockUpdate(
+    tabID: string,
+    pdfItem: ZoteroItemLike,
+    blockId: string,
+    newTranslated: string,
+    previousTranslated: string,
+    label: string
+  ): Promise<TranslatedBlock | null> {
+    let updatedBlock: TranslatedBlock | null = null;
+    await this.enqueueTabWrite(tabID, async () => {
+      const cached = this.docsByTab.get(tabID);
+      if (!cached) return;
+      const idx = cached.doc.blocks.findIndex((b) => b.id === blockId);
+      if (idx < 0) return;
+      const nextBlock: TranslatedBlock = { ...cached.doc.blocks[idx], translated: newTranslated };
+      const nextBlocks = cached.doc.blocks.slice();
+      nextBlocks[idx] = nextBlock;
+      const nextDoc: ZmtDocument = { ...cached.doc, blocks: nextBlocks };
+      const saved = await patchTranslationBlock(pdfItem, cached.filePath, nextDoc, blockId, nextBlock);
+      nextDoc.markdown = saved.markdown;
+      this.docsByTab.set(tabID, {
+        ...cached,
+        doc: nextDoc,
+        filePath: saved.filePath,
+      });
+      this.undoSnapshots.set(this.blockKey(tabID, blockId), {
+        previousTranslated,
+        label,
+      });
+      updatedBlock = nextBlock;
+    });
+    return updatedBlock;
+  }
+
+  public async retranslateSelectedBlocks(tabID: string, rawBlockIds: string[]): Promise<boolean> {
+    const cached = this.docsByTab.get(tabID);
+    if (!cached) return false;
+    if (this.activeJobs.has(tabID)) {
+      this.splitManager.showNotice(tabID, '整篇翻译正在进行中，请等待完成后再局部重译。', { tone: 'warn' });
+      return false;
+    }
+
+    const uniqueIds = Array.from(new Set(rawBlockIds)).filter((id) =>
+      cached.doc.blocks.some((b) => b.id === id)
+    );
+    if (uniqueIds.length === 0) return false;
+    if (uniqueIds.length > 8) {
+      this.splitManager.showNotice(tabID, '单次最多局部重译 8 段，整篇请使用工具栏重译。', { tone: 'warn' });
+      return false;
+    }
+
+    const busyIds = uniqueIds.filter((id) => this.blockJobs.has(this.blockKey(tabID, id)));
+    if (busyIds.length > 0) {
+      this.splitManager.showNotice(tabID, '所选段落正在处理中，请稍候…', { tone: 'warn' });
+      return false;
+    }
+
+    const cfg = getPluginConfig();
+    if (!cfg.llmApiKey && providerRequiresApiKey(cfg.llmProvider, cfg.llmBaseUrl)) {
+      this.splitManager.showNotice(tabID, `尚未配置 ${getProviderPreset(cfg.llmProvider).name} 的 API Key。`, {
+        tone: 'error',
+        actionLabel: '打开设置',
+        onAction: () => this.onOpenSettings(),
+      });
+      return false;
+    }
+
+    const reader = Zotero.Reader.getByTabID(tabID);
+    const pdfItem = reader ? await Zotero.Items.getAsync(reader.itemID) : null;
+    if (!pdfItem) {
+      this.splitManager.showNotice(tabID, '未找到当前阅读器对应的 PDF 条目，无法写回译文。', { tone: 'error' });
+      return false;
+    }
+
+    const controller = createAbortController();
+    const busyLabel = uniqueIds.length === 1 ? '正在重译该段…' : `正在重译所选 ${uniqueIds.length} 段…`;
+    for (const id of uniqueIds) {
+      this.blockJobs.set(this.blockKey(tabID, id), controller);
+      this.splitManager.setBlockBusy(tabID, id, busyLabel, () => controller.abort());
+    }
+
+    try {
+      const ctx = await getPdfContext(pdfItem);
+      const paper = getPaperContext(ctx.parentItem);
+      const { resolvedSrcById, fallbackPolishIds } = await this.resolveFullSourceForBlocks(
+        pdfItem,
+        reader,
+        cfg,
+        cached.doc,
+        uniqueIds
+      );
+      if (controller.signal.aborted) throw new Error('Operation aborted');
+
+      const allBlocks = cached.doc.blocks;
+      const targetIndices = uniqueIds
+        .map((id) => allBlocks.findIndex((b) => b.id === id))
+        .filter((idx) => idx >= 0)
+        .sort((a, b) => a - b);
+      const firstIdx = targetIndices[0];
+      const lastIdx = targetIndices[targetIndices.length - 1];
+
+      const beforeContext: BlockContextPair[] = allBlocks
+        .slice(Math.max(0, firstIdx - 2), firstIdx)
+        .filter((b) => b.src || b.translated)
+        .map((b) => ({ src: b.src, translated: b.translated }));
+      const afterContext: BlockContextPair[] = allBlocks
+        .slice(lastIdx + 1, Math.min(allBlocks.length, lastIdx + 3))
+        .filter((b) => b.src || b.translated)
+        .map((b) => ({ src: b.src, translated: b.translated }));
+
+      const opening = allBlocks.find((b) => b.type === 'text' && b.src && b.src.length >= 120 && !uniqueIds.includes(b.id));
+      const openingReference: BlockContextPair | undefined = opening
+        ? { src: opening.src, translated: opening.translated }
+        : undefined;
+
+      const usePolish = fallbackPolishIds.size === uniqueIds.length;
+      const targetSourceBlocks: SourceBlock[] = targetIndices.map((idx) => {
+        const b = allBlocks[idx];
+        const resolvedSrc = resolvedSrcById.get(b.id);
+        return {
+          id: b.id,
+          page: b.page,
+          type: b.type,
+          bbox: b.bbox,
+          level: b.level,
+          role: b.role,
+          src: usePolish ? b.translated : (resolvedSrc ?? (b.src || b.translated)),
+        };
+      });
+
+      const translator = this.createTranslator(cfg);
+      const mapped = await translator.retranslateBlocks(targetSourceBlocks, {
+        paper,
+        beforeContext,
+        afterContext,
+        openingReference,
+        polishMode: usePolish,
+        signal: controller.signal,
+        onStatus: (msg) => {
+          for (const id of uniqueIds) {
+            this.splitManager.setBlockBusy(tabID, id, msg, () => controller.abort());
+          }
+        },
+      });
+      if (controller.signal.aborted) throw new Error('Operation aborted');
+
+      let updatedCount = 0;
+      for (const idx of targetIndices) {
+        const orig = allBlocks[idx];
+        const nextText = mapped[orig.id]?.trim();
+        if (!nextText) continue;
+        const updated = await this.persistBlockUpdate(
+          tabID,
+          pdfItem,
+          orig.id,
+          nextText,
+          orig.translated,
+          '重译'
+        );
+        if (updated) {
+          this.splitManager.updateBlock(tabID, updated, { flash: true });
+          updatedCount++;
+        }
+      }
+
+      if (updatedCount > 0) {
+        const polishHint = usePolish ? '（未找到原文，已按上下文润色）' : '';
+        const msg =
+          updatedCount === 1
+            ? `已重新翻译该段并写回 .md${polishHint}`
+            : `已重新翻译 ${updatedCount} 段并写回 .md${polishHint}`;
+        this.splitManager.appendLog(tabID, 'info', msg);
+        if (updatedCount === 1) {
+          const singleId = targetIndices.map((i) => allBlocks[i].id).find((id) => mapped[id]?.trim());
+          this.splitManager.showNotice(tabID, msg, {
+            actionLabel: singleId ? '撤销' : undefined,
+            onAction: singleId ? () => void this.undoBlockChange(tabID, singleId) : undefined,
+          });
+        } else {
+          this.splitManager.showNotice(tabID, msg);
+        }
+        return true;
+      }
+      return false;
+    } catch (err) {
+      if (controller.signal.aborted) {
+        this.splitManager.showNotice(tabID, '已取消局部重译，原内容保持不变。', { tone: 'warn' });
+        return false;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      Zotero.logError(err);
+      this.splitManager.appendLog(tabID, 'error', `局部重译失败：${msg}`);
+      this.splitManager.showNotice(tabID, `局部重译失败（原内容未改动）：${msg}`, {
+        tone: 'error',
+        actionLabel: '重试',
+        onAction: () => void this.retranslateSelectedBlocks(tabID, uniqueIds),
+      });
+      return false;
+    } finally {
+      for (const id of uniqueIds) {
+        this.blockJobs.delete(this.blockKey(tabID, id));
+        this.splitManager.setBlockBusy(tabID, id, null);
+      }
+    }
+  }
+
+  public async repairFormulaForBlock(tabID: string, target: FormulaRepairTarget): Promise<boolean> {
+    const cached = this.docsByTab.get(tabID);
+    if (!cached) return false;
+    if (this.activeJobs.has(tabID)) {
+      this.splitManager.showNotice(tabID, '整篇翻译正在进行中，请等待完成后再修复公式。', { tone: 'warn' });
+      return false;
+    }
+
+    const blockId = target.blockId;
+    const key = this.blockKey(tabID, blockId);
+    if (this.blockJobs.has(key)) {
+      this.splitManager.showNotice(tabID, '该段正在处理中，请稍候…', { tone: 'warn' });
+      return false;
+    }
+
+    const origBlock = cached.doc.blocks.find((b) => b.id === blockId);
+    if (!origBlock) return false;
+
+    const cfg = getPluginConfig();
+    if (!cfg.llmApiKey && providerRequiresApiKey(cfg.llmProvider, cfg.llmBaseUrl)) {
+      this.splitManager.showNotice(tabID, `尚未配置 ${getProviderPreset(cfg.llmProvider).name} 的 API Key。`, {
+        tone: 'error',
+        actionLabel: '打开设置',
+        onAction: () => this.onOpenSettings(),
+      });
+      return false;
+    }
+
+    const reader = Zotero.Reader.getByTabID(tabID);
+    const pdfItem = reader ? await Zotero.Items.getAsync(reader.itemID) : null;
+    if (!pdfItem) {
+      this.splitManager.showNotice(tabID, '未找到当前阅读器对应的 PDF 条目，无法写回修复结果。', { tone: 'error' });
+      return false;
+    }
+
+    const controller = createAbortController();
+    this.blockJobs.set(key, controller);
+    this.splitManager.setBlockBusy(tabID, blockId, 'AI 修复公式中…', () => controller.abort());
+
+    try {
+      const ctx = await getPdfContext(pdfItem);
+      const paper = getPaperContext(ctx.parentItem);
+      const { resolvedSrcById } = await this.resolveFullSourceForBlocks(
+        pdfItem,
+        reader,
+        cfg,
+        cached.doc,
+        [blockId]
+      );
+      const sourceParagraph = resolvedSrcById.get(blockId) ?? (origBlock.src || undefined);
+      const translator = this.createTranslator(cfg);
+      let workingMarkdown = origBlock.translated;
+
+      if (target.mode === 'single-math' && target.items && target.items.length > 0) {
+        const ordered = target.items.slice().sort((a, b) => b.mathIndex - a.mathIndex);
+        for (let i = 0; i < ordered.length; i++) {
+          const item = ordered[i];
+          let fixedTex = '';
+          let lastError = '';
+          let previousAttempt: { fixed: string; validationError: string } | undefined;
+
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (controller.signal.aborted) throw new Error('Operation aborted');
+            const label =
+              attempt === 0
+                ? ordered.length > 1
+                  ? `AI 修复公式 (${i + 1}/${ordered.length})…`
+                  : 'AI 修复公式中…'
+                : '校验未通过，自动追修公式…';
+            this.splitManager.setBlockBusy(tabID, blockId, label, () => controller.abort());
+
+            const res = await translator.repairFormula(
+              {
+                mode: 'single-math',
+                displayMode: item.kind,
+                brokenTex: item.tex,
+                errorMessage: item.errorMessage,
+                paragraphMarkdown: workingMarkdown,
+                sourceParagraph,
+                paper,
+                previousAttempt,
+              },
+              {
+                signal: controller.signal,
+                onStatus: (msg) => this.splitManager.setBlockBusy(tabID, blockId, msg, () => controller.abort()),
+              }
+            );
+            fixedTex = sanitizeRepairedTex(res.fixed, item.kind);
+            const check = validateKatexFormula(fixedTex, item.kind === 'block');
+            if (check.ok) {
+              lastError = '';
+              break;
+            }
+            lastError = check.error ?? 'KaTeX 渲染校验失败';
+            previousAttempt = { fixed: fixedTex, validationError: lastError };
+          }
+
+          if (lastError) {
+            this.splitManager.appendLog(tabID, 'warn', `AI 公式修复校验未通过（未改动原文件）：${lastError}`);
+            this.splitManager.showNotice(
+              tabID,
+              `修复后公式仍无法通过 KaTeX 渲染校验，已保留原内容：${lastError}`,
+              {
+                tone: 'warn',
+                actionLabel: '重试',
+                onAction: () => void this.repairFormulaForBlock(tabID, target),
+              }
+            );
+            return false;
+          }
+
+          const patched = replaceMathSpanInBlock(
+            workingMarkdown,
+            { mathIndex: item.mathIndex, tex: item.tex, kind: item.kind },
+            fixedTex
+          );
+          if (!patched) {
+            throw new Error('无法在当前段落源码中定位到目标公式，未改动原文件。');
+          }
+          workingMarkdown = patched.markdown;
+        }
+      } else if (target.mode === 'raw-snippet' && target.rawSnippet) {
+        let fixedSnippet = '';
+        let lastError = '';
+        let previousAttempt: { fixed: string; validationError: string } | undefined;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (controller.signal.aborted) throw new Error('Operation aborted');
+          const res = await translator.repairFormula(
+            {
+              mode: 'raw-snippet',
+              brokenTex: target.rawSnippet,
+              paragraphMarkdown: workingMarkdown,
+              sourceParagraph,
+              paper,
+              previousAttempt,
+            },
+            {
+              signal: controller.signal,
+              onStatus: (msg) => this.splitManager.setBlockBusy(tabID, blockId, msg, () => controller.abort()),
+            }
+          );
+          fixedSnippet = res.fixed.trim();
+          const spans = scanMarkdownMathSpans(fixedSnippet);
+          let snippetErr = '';
+          for (const sp of spans) {
+            const check = validateKatexFormula(sp.tex, sp.kind === 'block');
+            if (!check.ok) {
+              snippetErr = check.error ?? 'KaTeX 渲染校验失败';
+              break;
+            }
+          }
+          if (!snippetErr) {
+            lastError = '';
+            break;
+          }
+          lastError = snippetErr;
+          previousAttempt = { fixed: fixedSnippet, validationError: snippetErr };
+        }
+
+        if (lastError) {
+          this.splitManager.showNotice(
+            tabID,
+            `修复后片段中的公式仍存在渲染错误，已保留原内容：${lastError}`,
+            {
+              tone: 'warn',
+              actionLabel: '重试',
+              onAction: () => void this.repairFormulaForBlock(tabID, target),
+            }
+          );
+          return false;
+        }
+
+        const patched = replaceRawFormulaSnippetInBlock(
+          workingMarkdown,
+          target.rawSnippet,
+          fixedSnippet,
+          { before: target.hintBefore, after: target.hintAfter }
+        );
+        if (!patched) {
+          throw new Error('模型改动了公式外的正文或未能定位原始片段，为保护原文已放弃写入。');
+        }
+        workingMarkdown = patched.markdown;
+      } else {
+        return false;
+      }
+
+      if (workingMarkdown === origBlock.translated) {
+        this.splitManager.showNotice(tabID, '公式内容无变化。');
+        return false;
+      }
+
+      const updated = await this.persistBlockUpdate(
+        tabID,
+        pdfItem,
+        blockId,
+        workingMarkdown,
+        origBlock.translated,
+        '修复公式'
+      );
+      if (!updated) return false;
+
+      this.splitManager.updateBlock(tabID, updated, { flash: true });
+      const msg = '已修复公式并写回 .md';
+      this.splitManager.appendLog(tabID, 'info', msg);
+      this.splitManager.showNotice(tabID, msg, {
+        actionLabel: '撤销',
+        onAction: () => void this.undoBlockChange(tabID, blockId),
+      });
+      return true;
+    } catch (err) {
+      if (controller.signal.aborted) {
+        this.splitManager.showNotice(tabID, '已取消公式修复，原内容保持不变。', { tone: 'warn' });
+        return false;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      Zotero.logError(err);
+      this.splitManager.appendLog(tabID, 'error', `AI 修复公式失败：${msg}`);
+      this.splitManager.showNotice(tabID, `AI 修复公式失败（原内容未改动）：${msg}`, {
+        tone: 'error',
+        actionLabel: '重试',
+        onAction: () => void this.repairFormulaForBlock(tabID, target),
+      });
+      return false;
+    } finally {
+      this.blockJobs.delete(key);
+      this.splitManager.setBlockBusy(tabID, blockId, null);
+    }
+  }
+
+  public async undoBlockChange(tabID: string, blockId: string): Promise<boolean> {
+    const key = this.blockKey(tabID, blockId);
+    const snap = this.undoSnapshots.get(key);
+    const cached = this.docsByTab.get(tabID);
+    if (!snap || !cached) return false;
+    if (this.blockJobs.has(key)) {
+      this.splitManager.showNotice(tabID, '该段正在处理中，请稍候…', { tone: 'warn' });
+      return false;
+    }
+    const reader = Zotero.Reader.getByTabID(tabID);
+    const pdfItem = reader ? await Zotero.Items.getAsync(reader.itemID) : null;
+    if (!pdfItem) return false;
+
+    try {
+      let restoredBlock: TranslatedBlock | null = null;
+      await this.enqueueTabWrite(tabID, async () => {
+        const current = this.docsByTab.get(tabID);
+        if (!current) return;
+        const idx = current.doc.blocks.findIndex((b) => b.id === blockId);
+        if (idx < 0) return;
+        const nextBlock: TranslatedBlock = { ...current.doc.blocks[idx], translated: snap.previousTranslated };
+        const nextBlocks = current.doc.blocks.slice();
+        nextBlocks[idx] = nextBlock;
+        const nextDoc: ZmtDocument = { ...current.doc, blocks: nextBlocks };
+        const saved = await patchTranslationBlock(pdfItem, current.filePath, nextDoc, blockId, nextBlock);
+        nextDoc.markdown = saved.markdown;
+        this.docsByTab.set(tabID, {
+          ...current,
+          doc: nextDoc,
+          filePath: saved.filePath,
+        });
+        restoredBlock = nextBlock;
+      });
+      this.undoSnapshots.delete(key);
+      if (restoredBlock) {
+        this.splitManager.updateBlock(tabID, restoredBlock, { flash: true });
+        this.splitManager.showNotice(tabID, '已撤销修改并恢复原内容');
+        this.splitManager.appendLog(tabID, 'info', `已撤销段落 ${blockId} 的「${snap.label}」修改`);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.splitManager.showNotice(tabID, `撤销失败：${msg}`, { tone: 'error' });
+      return false;
+    }
   }
 
   public register(): void {
@@ -167,6 +862,12 @@ export class ReaderController {
       controller.abort();
     }
     this.activeJobs.clear();
+    for (const controller of this.blockJobs.values()) {
+      controller.abort();
+    }
+    this.blockJobs.clear();
+    this.undoSnapshots.clear();
+    this.writeQueues.clear();
 
     if (this.toolbarListener && Zotero.Reader.unregisterEventListener) {
       Zotero.Reader.unregisterEventListener('renderToolbar', this.toolbarListener);
@@ -1007,25 +1708,7 @@ export class ReaderController {
       }
 
       const paper = getPaperContext(ctx.parentItem);
-      const translator = new OpenAITranslator({
-        provider: cfg.llmProvider,
-        baseUrl: cfg.llmBaseUrl,
-        apiKey: cfg.llmApiKey,
-        model: cfg.llmModel,
-        targetLang: cfg.targetLang,
-        reasoningEffort: cfg.reasoningEffort,
-        timeoutMs: cfg.llmTimeoutSec * 1000,
-        stream: true,
-        translationPrompt: cfg.translationPrompt,
-        filterNonContent: cfg.filterNonContent,
-        filterCoverPage: cfg.filterCoverPage,
-        translationMode: cfg.translationMode,
-        fetchImpl: zoteroFetch,
-        sleepImpl: safeSleep,
-        setTimeoutImpl: safeSetTimeout,
-        clearTimeoutImpl: safeClearTimeout,
-        createAbortControllerImpl: createAbortController,
-      });
+      const translator = this.createTranslator(cfg);
 
       let zmtDoc: ZmtDocument;
 

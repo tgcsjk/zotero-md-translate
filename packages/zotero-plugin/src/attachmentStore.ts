@@ -1,4 +1,11 @@
-import { parseZmtMarkdown, type PaperContext, type ZmtDocument } from '@zmt/core';
+import {
+  parseZmtMarkdown,
+  replaceBlockInZmtMarkdown,
+  serializeZmtMarkdown,
+  type PaperContext,
+  type TranslatedBlock,
+  type ZmtDocument,
+} from '@zmt/core';
 import type { ZoteroItemLike } from './zoteroTypes';
 
 export interface PdfContext {
@@ -180,6 +187,41 @@ export async function saveTranslation(
   } finally {
     await IOUtils.remove(tempFile, { ignoreAbsent: true }).catch(() => undefined);
   }
+}
+
+export async function patchTranslationBlock(
+  pdfItem: ZoteroItemLike,
+  filePath: string,
+  updatedDoc: ZmtDocument,
+  blockId: string,
+  updatedBlock: TranslatedBlock
+): Promise<{ filePath: string; markdown: string }> {
+  if (filePath) {
+    try {
+      if (await IOUtils.exists(filePath)) {
+        const diskMarkdown = await IOUtils.readUTF8(filePath);
+        const patched = replaceBlockInZmtMarkdown(diskMarkdown, blockId, updatedBlock);
+        if (patched !== null) {
+          const tmpPath = `${filePath}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
+          await IOUtils.writeUTF8(filePath, patched, { tmpPath });
+          try {
+            const existing = await findTranslationAttachment(pdfItem);
+            if (existing) await existing.saveTx();
+          } catch {
+            // Non-fatal if attachment metadata didn't change
+          }
+          return { filePath, markdown: patched };
+        }
+      }
+    } catch {
+      // Fall through to full saveTranslation below
+    }
+  }
+
+  const { version: _v, coordSpace: _c, blocks: _b, ...metaWithoutBlocks } = updatedDoc.meta;
+  const serialized = serializeZmtMarkdown(metaWithoutBlocks, updatedDoc.blocks);
+  const saved = await saveTranslation(pdfItem, serialized, { replaceExisting: true });
+  return { filePath: saved.filePath, markdown: serialized };
 }
 
 export async function resolvePdfItem(item: ZoteroItemLike): Promise<ZoteroItemLike | null> {

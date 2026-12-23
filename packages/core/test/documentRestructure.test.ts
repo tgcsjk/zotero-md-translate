@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  cleanFigureCaptionText,
   mergeCrossPageText,
   normalizeDoiText,
   normalizePacsText,
@@ -169,8 +170,9 @@ describe('cross-page paragraph merging & footnote stripping', () => {
     expect(meta?.src).toBe('PACS numbers: 05.30.Fk, 02.70.Ss, 71.27.+a');
     expect(plan.preserved.has(meta!)).toBe(true);
     expect(plan.pending.some((b) => b.src.includes('05.30.Fk'))).toBe(false);
-    // Placed right after Abstract paragraph and before body paragraph
-    expect(plan.visible.indexOf(meta!)).toBe(plan.visible.findIndex((b) => b.id === 'abs') + 1);
+    // Placed after affiliation and before Abstract
+    expect(plan.visible.indexOf(meta!)).toBe(plan.visible.findIndex((b) => b.id === 'aff') + 1);
+    expect(plan.visible.indexOf(meta!)).toBeLessThan(plan.visible.findIndex((b) => b.id === 'abs'));
   });
 });
 
@@ -207,9 +209,10 @@ describe('metadata extraction and unified relocation', () => {
     const introIdx = vis.findIndex((b) => b.id === 'intro');
 
     expect(emailIdx).toBe(affIdx + 1);
-    expect(emailIdx).toBeLessThan(absIdx);
-    expect(doiPacsIdx).toBe(absTIdx + 1);
-    expect(doiPacsIdx).toBeLessThan(introIdx);
+    expect(doiPacsIdx).toBe(emailIdx + 1);
+    expect(doiPacsIdx).toBeLessThan(absIdx);
+    expect(absTIdx).toBeGreaterThan(absIdx);
+    expect(absTIdx).toBeLessThan(introIdx);
     expect(vis[doiPacsIdx].src).toBe(
       'DOI: 10.1103/PhysRevLett.120.017702  \nPACS numbers: 74.20.-z, 71.10.Pm'
     );
@@ -224,7 +227,7 @@ describe('metadata extraction and unified relocation', () => {
     expect(plan2.visible.map((b) => b.src)).toEqual(vis.map((b) => b.src));
   });
 
-  it('omits missing metadata fields cleanly and places DOI after abstract on PRL letters without Introduction', () => {
+  it('omits missing metadata fields cleanly and places DOI after affiliation before abstract on PRL letters', () => {
     const blocks: SourceBlock[] = [
       blk('t', 0, 'A Short Letter', 'heading', { level: 1 }),
       blk('aff', 0, 'Department of Physics, Test University', 'text', { role: 'affiliation' }),
@@ -238,7 +241,8 @@ describe('metadata extraction and unified relocation', () => {
     expect(res.hasPacs).toBe(false);
     expect(res.extractedContacts).toBe(0);
     const doiIdx = res.blocks.findIndex((b) => b.role === 'metadata');
-    expect(doiIdx).toBe(res.blocks.findIndex((b) => b.id === 'abs') + 1);
+    expect(doiIdx).toBe(res.blocks.findIndex((b) => b.id === 'aff') + 1);
+    expect(doiIdx).toBeLessThan(res.blocks.findIndex((b) => b.id === 'abs'));
     expect(res.blocks[doiIdx].src).toBe('DOI: 10.1103/PhysRevLett.130.010101');
     expect(res.blocks[doiIdx].src).not.toContain('PACS');
   });
@@ -327,5 +331,215 @@ describe('TOC detection, format repair, and unified page-number preservation', (
 
     const planOff = planTranslation(blocks, false);
     expect(planOff.visible).toEqual(blocks);
+  });
+});
+
+describe('Nature/PRB/IOP front-matter ordering and affiliation relocation', () => {
+  it('relocates Nature page-bottom packed affiliations, splits notes/email, places DOI then dates before abstract, and stays idempotent', () => {
+    const blocks: SourceBlock[] = [
+      blk('b0', 0, 'Signatures of chiral superconductivity in rhombohedral graphene', 'heading', {
+        level: 1,
+        bbox: [60, 56, 867, 130],
+      }),
+      blk('b1', 0, 'https://doi.org/10.1038/s41586-025-09169-7', 'text', { bbox: [60, 179, 342, 196] }),
+      blk('b2', 0, 'Received: 1 September 2024', 'text', { bbox: [60, 201, 248, 217] }),
+      blk('b3', 0, 'Accepted: 16 May 2025', 'text', { bbox: [60, 221, 216, 237] }),
+      blk('b4', 0, 'Published online: 22 May 2025', 'text', { bbox: [60, 241, 260, 256] }),
+      blk('b5', 0, 'Check for updates', 'text', { bbox: [62, 262, 206, 278] }),
+      blk(
+        'b6',
+        0,
+        'Tonghang Han<sup>1,6</sup>, Zhengguang Lu<sup>1,2,6</sup>, Zach Hadjri<sup>1,6</sup>, Liang Fu<sup>1</sup> & Long Ju<sup>1\u2009✉</sup>',
+        'text',
+        { bbox: [357, 179, 910, 250] }
+      ),
+      blk(
+        'b7',
+        0,
+        'Chiral superconductors are unconventional superconducting states that break time-reversal symmetry spontaneously and typically feature Cooper pairing at non-zero angular momentum. Such states may host Majorana fermions and provide an important platform for topological physics research and fault-tolerant quantum computing.',
+        'text',
+        { bbox: [357, 273, 939, 654] }
+      ),
+      blk(
+        'b8',
+        0,
+        'Topological superconductivity has been conceived as a new quantum state of matter with great potential applications in quantum computing.',
+        'text',
+        { bbox: [58, 683, 497, 889] }
+      ),
+      blk(
+        'b12',
+        0,
+        '<sup>1</sup>Department of Physics, Massachusetts Institute of Technology, Cambridge, MA, USA. <sup>2</sup>Department of Physics, Florida State University, Tallahassee, FL, USA. <sup>3</sup>Department of Physics, University of Basel, Basel, Switzerland. <sup>4</sup>Research Center for Electronic and Optical Materials, National Institute for Materials Science, Tsukuba, Japan. <sup>5</sup>Research Center for Materials Nanoarchitectonics, National Institute for Materials Science, Tsukuba, Japan. <sup>6</sup>These authors contributed equally: Tonghang Han, Zhengguang Lu, Zach Hadjri. <sup>✉</sup>e-mail: longju@mit.edu',
+        'other',
+        { bbox: [60, 906, 939, 943] }
+      ),
+    ];
+
+    const plan = planTranslation(blocks);
+    const vis = plan.visible;
+
+    expect(vis.some((b) => /check for updates/i.test(b.src))).toBe(false);
+    expect(vis.map((b) => b.src.slice(0, 24))).toEqual([
+      'Signatures of chiral sup',
+      'Tonghang Han<sup>1,6</su',
+      '<sup>1</sup>Department o',
+      '<sup>6</sup>These author',
+      'DOI: 10.1038/s41586-025-',
+      'Received: 1 September 20',
+      'Chiral superconductors a',
+      'Topological superconduct',
+    ]);
+
+    // Check line splits and preservation
+    expect(vis[2].role).toBe('affiliation');
+    expect(vis[2].src.split('\n')).toHaveLength(5);
+    expect(vis[3].role).toBe('metadata');
+    expect(vis[3].src).toContain('These authors contributed equally');
+    expect(vis[3].src).toContain('longju@mit.edu');
+    expect(vis[4].src).toBe('DOI: 10.1038/s41586-025-09169-7');
+    expect(vis[5].src).toBe(
+      'Received: 1 September 2024  \nAccepted: 16 May 2025  \nPublished online: 22 May 2025'
+    );
+
+    // Front metadata preserved, abstract & body translated
+    for (const i of [1, 2, 3, 4, 5]) {
+      expect(plan.preserved.has(vis[i])).toBe(true);
+    }
+    expect(plan.preserved.has(vis[0])).toBe(false);
+    expect(plan.preserved.has(vis[6])).toBe(false);
+    expect(plan.preserved.has(vis[7])).toBe(false);
+
+    // Idempotency
+    const plan2 = planTranslation(vis);
+    expect(plan2.visible.map((b) => b.src)).toEqual(vis.map((b) => b.src));
+  });
+
+  it('keeps PRB sequential affiliations contiguous and preserved before email, DOI/PACS, and dates', () => {
+    const blocks: SourceBlock[] = [
+      blk('b0', 0, 'PHYSICAL REVIEW B 91, 241117(R) (2015)', 'heading', { level: 1, bbox: [357, 50, 640, 65] }),
+      blk('b1', 0, 'Solving the fermion sign problem', 'heading', { level: 1, bbox: [77, 81, 920, 100] }),
+      blk('b2', 0, 'Zi-Xiang Li,<sup>1</sup> Yi-Fan Jiang,<sup>1,2</sup> and Hong Yao<sup>1,3,\\*</sup>', 'text', { bbox: [332, 113, 663, 128] }),
+      blk('b3', 0, '<sup>1</sup>Institute for Advanced Study, Tsinghua University, Beijing 100084, China', 'text', { bbox: [273, 128, 724, 143] }),
+      blk('b4', 0, '<sup>2</sup>Department of Physics, Stanford University, Stanford, California 94305, USA', 'text', { bbox: [263, 141, 734, 156] }),
+      blk('b5', 0, '<sup>3</sup>Collaborative Innovation Center of Quantum Matter, Beijing 100084, China', 'text', { bbox: [266, 156, 733, 171] }),
+      blk('b6', 0, '(Received 27 August 2014; published 30 June 2015)', 'text', { bbox: [202, 171, 795, 185] }),
+      blk('b7', 0, 'We discover a quantum Monte Carlo method to solve the fermion sign problem in interacting fermion models.', 'text', { bbox: [164, 193, 833, 320] }),
+      blk('b8', 0, 'DOI: 10.1103/PhysRevB.91.241117', 'text', { bbox: [166, 330, 385, 344] }),
+      blk('b12', 0, 'PACS number(s): 05.30.Fk, 02.70.Ss, 71.27.+a', 'text', { bbox: [538, 330, 831, 345] }),
+      blk('b18', 0, '<sup>\\*</sup>yaohong@tsinghua.edu.cn', 'other', { bbox: [87, 917, 257, 932] }),
+    ];
+
+    const plan = planTranslation(blocks);
+    const ids = plan.visible.map((b) => b.id);
+    expect(ids).toEqual(['b0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b18', 'b8', 'b6', 'b7']);
+    for (const id of ['b2', 'b3', 'b4', 'b5', 'b18', 'b8', 'b6']) {
+      expect(plan.preserved.has(plan.visible.find((b) => b.id === id)!)).toBe(true);
+    }
+    expect(plan.preserved.has(plan.visible.find((b) => b.id === 'b7')!)).toBe(false);
+
+    const plan2 = planTranslation(plan.visible);
+    expect(plan2.visible.map((b) => b.src)).toEqual(plan.visible.map((b) => b.src));
+  });
+
+  it('does not relocate substantive page-bottom prose footnotes (IOP style)', () => {
+    const blocks: SourceBlock[] = [
+      blk('t', 0, 'Chiral superconductors', 'heading', { level: 1, bbox: [75, 143, 532, 173] }),
+      blk('a', 0, 'Catherine Kallin<sup>1</sup> and John Berlinsky<sup>2</sup>', 'text', { bbox: [75, 202, 411, 218] }),
+      blk('aff1', 0, '<sup>1</sup> McMaster University, Hamilton, ON, Canada', 'text', { bbox: [75, 228, 371, 242] }),
+      blk('abs_h', 0, 'Abstract', 'heading', { level: 2, bbox: [75, 360, 200, 380] }),
+      blk('abs', 0, 'Chiral superconductivity is a striking quantum phenomenon in which the gap breaks time-reversal symmetry.', 'text', { bbox: [75, 390, 900, 460] }),
+      blk('fn3', 0, '<sup>3</sup> For an overview of the status of superconductivity theory and experiment in 1969, see [3].', 'other', { bbox: [75, 860, 482, 885] }),
+      blk('fn4', 0, '<sup>4</sup> For an overview of early experiments on superfluid <sup>3</sup>He, see [9].', 'other', { bbox: [75, 884, 433, 898] }),
+    ];
+
+    const plan = planTranslation(blocks);
+    const fn3 = plan.visible.find((b) => b.id === 'fn3')!;
+    const fn4 = plan.visible.find((b) => b.id === 'fn4')!;
+    expect(plan.visible.indexOf(fn3)).toBeGreaterThan(plan.visible.findIndex((b) => b.id === 'abs'));
+    expect(plan.preserved.has(fn3)).toBe(false);
+    expect(plan.preserved.has(fn4)).toBe(false);
+  });
+});
+
+describe('multi-panel figure caption noise cleaning and split merging', () => {
+  it('cleans orphan panel labels, strips glued leading labels, and preserves genuine short captions', () => {
+    expect(cleanFigureCaptionText('a', true)).toBe('');
+    expect(cleanFigureCaptionText('j\nk', true)).toBe('');
+    expect(cleanFigureCaptionText('C\n」', true)).toBe('');
+    expect(cleanFigureCaptionText('8', true)).toBe('');
+    expect(cleanFigureCaptionText('一', true)).toBe('');
+    expect(cleanFigureCaptionText('(a)', true)).toBe('');
+    expect(cleanFigureCaptionText('b\nT2', true)).toBe('');
+    expect(cleanFigureCaptionText('$B _ { \\perp }$ (T)', true)).toBe('');
+    expect(cleanFigureCaptionText('n\nFig. 3 | Spin and valley polarization.', true)).toBe(
+      'Fig. 3 | Spin and valley polarization.'
+    );
+    expect(cleanFigureCaptionText('h\ni\nExtended Data Fig. 4 | Device T3.', true)).toBe(
+      'Extended Data Fig. 4 | Device T3.'
+    );
+    expect(cleanFigureCaptionText('(e)\nFigure 7. Fermi surfaces.', true)).toBe(
+      'Figure 7. Fermi surfaces.'
+    );
+    expect(cleanFigureCaptionText('一\nQM to the right of SC1.', true)).toBe(
+      'QM to the right of SC1.'
+    );
+    expect(cleanFigureCaptionText('d\n$n_e = 0.5$ in tetralayer graphene.', true)).toBe(
+      '$n_e = 0.5$ in tetralayer graphene.'
+    );
+    expect(cleanFigureCaptionText('Fig. 1. Schematic.', true)).toBe('Fig. 1. Schematic.');
+  });
+
+  it('merges two-column split captions across body text and adjacent post-References Extended Data captions without merging distinct figures', () => {
+    const blocks: SourceBlock[] = [
+      blk('h', 0, 'Introduction', 'heading', { level: 2 }),
+      blk('fig1a', 1, 'Fig. 1 | Superconductivity in flat bands. c,d, Four-terminal', 'figure_caption', {
+        bbox: [344, 288, 635, 432],
+      }),
+      blk('body1', 1, 'Here we report the DC transport study of rhombohedral stacked graphene devices.', 'text', {
+        bbox: [58, 711, 497, 943],
+      }),
+      blk('noise1', 1, 'j\nk', 'figure_caption', { bbox: [287, 402, 507, 512] }),
+      blk('noise2', 1, '$B _ { \\perp }$ (T)', 'figure_caption', { bbox: [369, 413, 647, 510] }),
+      blk('fig1b', 1, 'resistance $R_{xx}$ as a function of $n_e$ and $D$.', 'figure_caption', {
+        bbox: [652, 287, 941, 432],
+      }),
+      blk('p2_fig1', 2, 'Figure 1. First distinct caption on page 2.', 'figure_caption', { bbox: [100, 100, 480, 200] }),
+      blk('p2_fig2', 2, 'Figure 2. Second distinct caption on page 2.', 'figure_caption', { bbox: [520, 100, 900, 200] }),
+      blk('refs_h', 3, 'References', 'heading', { level: 2 }),
+      blk('ref1', 3, '1. Author, A. Title. Nature 600, 1 (2022).', 'other', { role: 'reference' }),
+      blk('ed4_noise', 4, 'h', 'figure_caption', { bbox: [100, 100, 200, 200] }),
+      blk('ed4a', 4, 'h\ni\nExtended Data Fig. 4 | Device T3. d–f, Inside SC1 and SC3.', 'figure_caption', {
+        bbox: [351, 491, 662, 669],
+      }),
+      blk('ed4b', 4, 'The vanishing differential resistance persists to about 1 T.', 'figure_caption', {
+        bbox: [670, 526, 931, 624],
+      }),
+    ];
+
+    const res = restructureDocumentBlocks(blocks, { firstContentPage: 0 });
+    expect(res.droppedCaptionNoise).toBe(3);
+    expect(res.mergedCaptions).toBe(2);
+
+    const caps = res.blocks.filter((b) => b.type === 'figure_caption');
+    expect(caps).toHaveLength(4);
+    expect(caps[0].src).toBe(
+      'Fig. 1 | Superconductivity in flat bands. c,d, Four-terminal resistance $R_{xx}$ as a function of $n_e$ and $D$.'
+    );
+    expect(caps[0].bbox).toEqual([344, 287, 941, 432]);
+    // Body paragraph preserved intact
+    expect(res.blocks.find((b) => b.id === 'body1')?.src).toContain('DC transport study');
+    // Distinct figures on page 2 remain separate
+    expect(caps[1].src).toBe('Figure 1. First distinct caption on page 2.');
+    expect(caps[2].src).toBe('Figure 2. Second distinct caption on page 2.');
+    // Post-References Extended Data Fig. 4 merged cleanly with leading noise stripped
+    expect(caps[3].src).toBe(
+      'Extended Data Fig. 4 | Device T3. d–f, Inside SC1 and SC3. The vanishing differential resistance persists to about 1 T.'
+    );
+    expect(caps[3].bbox).toEqual([351, 491, 931, 669]);
+
+    // Idempotency
+    const res2 = restructureDocumentBlocks(res.blocks, { firstContentPage: 0 });
+    expect(res2.blocks.map((b) => b.src)).toEqual(res.blocks.map((b) => b.src));
   });
 });

@@ -3,6 +3,8 @@ import {
   MarkdownPanelView,
   removeGlobalFontStyles,
   type AgentPromptReadyInfo,
+  type FormulaRepairTarget,
+  type NoticeOptions,
   type PanelViewCallbacks,
   type StepStage,
 } from './markdownPanelView';
@@ -25,6 +27,11 @@ export interface SplitPanelCallbacks {
   onClose(tabID: string): void;
   onToggleFollow(tabID: string, enabled: boolean): void;
   onJumpToBlock(tabID: string, target: PdfJumpTarget): void;
+  onRetranslateBlocks?: (tabID: string, blockIds: string[]) => void;
+  onRepairFormula?: (tabID: string, target: FormulaRepairTarget) => void;
+  onUndoBlockChange?: (tabID: string, blockId: string) => void;
+  canUndoBlock?: (tabID: string, blockId: string) => boolean;
+  isBlockBusy?: (tabID: string, blockId: string) => boolean;
 }
 
 type SavedProp = [string, string];
@@ -210,6 +217,11 @@ export class SplitPanelManager {
       onToggleFollow: (enabled) => this.callbacks.onToggleFollow(tabID, enabled),
       onJumpToBlock: (target) => this.callbacks.onJumpToBlock(tabID, target),
       getCopyMode: () => getPluginConfig().copyMode,
+      onRetranslateBlocks: (blockIds) => this.callbacks.onRetranslateBlocks?.(tabID, blockIds),
+      onRepairFormula: (target) => this.callbacks.onRepairFormula?.(tabID, target),
+      onUndoBlockChange: (blockId) => this.callbacks.onUndoBlockChange?.(tabID, blockId),
+      canUndoBlock: (blockId) => Boolean(this.callbacks.canUndoBlock?.(tabID, blockId)),
+      isBlockBusy: (blockId) => Boolean(this.callbacks.isBlockBusy?.(tabID, blockId)),
     };
     const view = new MarkdownPanelView(panelHost, viewCallbacks);
 
@@ -470,8 +482,16 @@ export class SplitPanelManager {
     this.sessions.get(tabID)?.view.showError(stageLabel, message, detail);
   }
 
-  public showNotice(tabID: string, message: string): void {
-    this.sessions.get(tabID)?.view.showNotice(message);
+  public showNotice(tabID: string, message: string, options?: NoticeOptions): void {
+    this.sessions.get(tabID)?.view.showNotice(message, options);
+  }
+
+  public updateBlock(tabID: string, block: TranslatedBlock, options?: { flash?: boolean }): boolean {
+    return Boolean(this.sessions.get(tabID)?.view.updateBlock(block, options));
+  }
+
+  public setBlockBusy(tabID: string, blockId: string, label: string | null, onCancel?: () => void): void {
+    this.sessions.get(tabID)?.view.setBlockBusy(blockId, label, onCancel);
   }
 
   public showAgentPromptReady(tabID: string, info: AgentPromptReadyInfo): void {

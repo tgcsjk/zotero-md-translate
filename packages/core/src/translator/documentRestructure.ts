@@ -13,6 +13,9 @@ export interface RestructureResult {
   hasPacs: boolean;
   mergedParagraphs: number;
   repairedTocEntries: number;
+  droppedCaptionNoise: number;
+  mergedCaptions: number;
+  relocatedAffiliations: number;
 }
 
 export interface TocParsedEntry {
@@ -52,21 +55,31 @@ const ABSTRACT_INLINE_RE =
 
 const TOC_HEADING_RE = /^(?:table\s+of\s+contents|contents|目\s*录|目\s*錄)\s*[:：.]?$/i;
 
-const FRONT_DATE_RE =
+export const FRONT_DATE_RE =
   /^\(?(?:received|submitted|accepted|revised|published(?: online)?|available online|收稿日期|接收日期)[ :：].{0,220}\d{4}\s*[).。]?\s*$/i;
+
+const FRONT_UI_BADGE_RE = /^(?:check\s+for\s+updates|crossmark)$/i;
 
 const EMAIL_RE = /[\w.+%-]+@[\w.-]+\.[A-Za-z]{2,}/;
 
 const CONTACT_LABEL_RE =
-  /^(?:<sup>[\d,*†‡§¶ ]{1,12}<\/sup>\s*|[\\*†‡§¶]+[\s,]*|[a-z0-9]\)\s*){0,2}(?:e-?mail(?:\s+address(?:es)?)?|electronic\s+address(?:es)?|correspond(?:ing\s+author|ence)(?:\s+to)?|author\s+to\s+whom\s+correspondence\s+should\s+be\s+addressed|for\s+correspondence|通讯作者|通信作者|联系邮箱|电子邮箱|邮箱)\b/i;
+  /^(?:<sup>[\d,*†‡§¶✉\uFE0F\s]{1,12}<\/sup>\s*|[\\*†‡§¶✉\uFE0F]+[\s,]*|[a-z0-9]\)\s*){0,2}(?:e-?mail(?:\s+address(?:es)?)?|electronic\s+address(?:es)?|correspond(?:ing\s+author|ence)(?:\s+to)?|author\s+to\s+whom\s+correspondence\s+should\s+be\s+addressed|for\s+correspondence|通讯作者|通信作者|联系邮箱|电子邮箱|邮箱)\b/i;
 
 const AUTHOR_FOOTNOTE_RE =
-  /^(?:<sup>[\d,*†‡§¶ ]{1,12}<\/sup>\s*|[\\*†‡§¶]+[\s,]*|[a-z0-9]\)\s*){0,2}(?:present\s+address|current\s+address|permanent\s+address|also\s+at|on\s+leave\s+from|these\s+authors\s+contributed\s+equally|equal\s+contribution|orcid)\b/i;
+  /^(?:<sup>[\d,*†‡§¶✉\uFE0F\s]{1,12}<\/sup>\s*|[\\*†‡§¶✉\uFE0F]+[\s,]*|[a-z0-9]\)\s*){0,2}(?:present\s+address|current\s+address|permanent\s+address|also\s+at|on\s+leave\s+from|these\s+authors\s+contributed\s+equally|equal\s+contribution|orcid)\b/i;
 
 const ORCID_RE = /(?:orcid\s*[:：]?\s*|https?:\/\/orcid\.org\/)\d{4}-\d{4}-\d{4}-[\dX]{4}/i;
 
 const AFFILIATION_RE =
-  /(?:^|[^\p{L}])(?:universit(?:y|ies|ät|é|à|eit)|universidad(?:e)?|institut(?:e|o)?|department|school of|faculty of|laborator(?:y|ies|io)|hospital|college|academy of|research (?:cent(?:er|re)|institute)|centre for|centro de)(?!\p{L})|大学|大學|研究所|研究院|科学院|医院|醫院|学院|學院/iu;
+  /(?:^|[^\p{L}])(?:universit(?:y|ies|ät|é|à|eit)|universidad(?:e)?|institut(?:e|o)?|department|division of|school of|faculty of|laborator(?:y|ies|io)|hospital|college|academy of|(?:research|innovation|national|international|collaborative|state|key|joint)?\s*cent(?:er|re)\s+(?:for|of)|centro de|max[- ]planck|cnrs|cern|nist|nasa)(?!\p{L})|大学|大學|研究所|研究院|科学院|医院|醫院|学院|學院|研究中心|创新中心|重点实验室|实验室|中心/iu;
+
+const AFFILIATION_GLOBAL_RE = new RegExp(AFFILIATION_RE.source, 'giu');
+
+const PROSE_AFFILIATION_VETO_RE =
+  /[。!?]|\b(?:we|our|this|is|are|was|were|has|have|shows?|using|investigat\w*|overview|reported|observed|measured|demonstrate\w*|conclude\w*|see\s+(?:ref|fig|eq|table|\[\d))/i;
+
+const INLINE_SUP_SPLIT_RE =
+  /(?<=[.;])\s+(?=(?:<sup>[\d,*†‡§¶✉\uFE0F\s]{1,12}<\/sup>|[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§¶✉\uFE0F]+)\s*(?=[A-Z\p{Script=Han}]|e-?mail|electronic|correspond))/giu;
 
 const PUBLISHER_FOOTER_RE =
   /^(?:published\s+by\s+the\s+american\s+physical\s+society|©\s*\d{4}.{0,160}|\d{4}-[\dX]{4}\/\d{4}\/\d+\([^)]+\)\/\S+|all\s+rights\s+reserved\.?|this\s+article\s+is\s+licensed\s+under|licensee\s+mdpi|open\s+access\s+article\s+distributed)/i;
@@ -83,8 +96,11 @@ const PACS_CAPTURE_RE = new RegExp(
   'i'
 );
 
-const CAPTION_BLOCK_RE =
-  /^(?:fig(?:ure)?s?\.?\s*\d+|table\s*(?:\d+|[IVXLCDM]+)|scheme\s*\d+|图\s*\d+|表\s*\d+)\s*[:：.]\s*/i;
+const FIGURE_CAPTION_HEAD_RE =
+  /^(?:(?:extended\s+data|supplementary|supplemental|supporting)\s+)?(?:fig(?:ure)?s?\.?|scheme|plate|chart)\s*(?:[A-Z]?\d+[a-z]?|[IVXLCDM]+)(?:\s*[:：.|—–\-]|\s+)|^(?:扩展数据|补充|附)?图\s*[A-Za-z]?\d+(?:\s*[:：.|—–\-]|\s|$)/i;
+
+const TABLE_CAPTION_HEAD_RE =
+  /^(?:(?:extended\s+data|supplementary|supplemental|supporting)\s+)?table\s*(?:[A-Z]?\d+[a-z]?|[IVXLCDM]+)(?:\s*[:：.|—–\-]|\s+)|^(?:扩展数据|补充|附)?表\s*[A-Za-z]?\d+(?:\s*[:：.|—–\-]|\s|$)/i;
 
 const PACS_CODE_LIST_RE =
   /^\d{2}\s*\.\s*\d{2}\s*\.\s*[-+A-Za-z0-9]{1,3}(?:\s*[,;]\s*\d{2}\s*\.\s*\d{2}\s*\.\s*[-+A-Za-z0-9]{1,3})*[.]?\s*$/;
@@ -267,21 +283,95 @@ function isBodyStartBlock(block: SourceBlock): boolean {
   );
 }
 
-function isAffiliationLike(src: string): boolean {
-  return (
-    src.length < 460 &&
-    AFFILIATION_RE.test(src) &&
-    !/[。!?]|\b(?:we|our|this|is|are|was|were|has|have|shows?|using|study|investigat\w*)\b/i.test(src) &&
-    (!/[a-z]\.$/i.test(src) || /,/.test(src))
-  );
+function leadingSupNumber(src: string): number | null {
+  const t = src.trim();
+  const supTag = t.match(/^<sup>\s*(\d{1,2})\s*<\/sup>/i);
+  if (supTag) return Number(supTag[1]);
+  const uniMap: Record<string, string> = {
+    '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4',
+    '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  };
+  const uniMatch = t.match(/^([⁰¹²³⁴⁵⁶⁷⁸⁹]{1,2})/);
+  if (uniMatch) {
+    return Number(uniMatch[1].split('').map((c) => uniMap[c]).join(''));
+  }
+  const numMatch = t.match(/^(\d{1,2})[.)]?\s+/);
+  if (numMatch) return Number(numMatch[1]);
+  return null;
 }
 
-function isBylineLike(src: string, nearAffiliation: boolean): boolean {
-  if (src.length > 650 || /[!?。]|[a-z]{3,}\.\s+[A-Z]/.test(src)) return false;
-  if (/^(?:authors?\s*[:：]|作者[：:])/i.test(src)) return true;
-  const marks = src.match(/<sup>[\d,*†‡ ]{1,12}<\/sup>|[\p{L}][¹²³⁴⁵⁶⁷⁸⁹*†‡\d]+/gu);
-  if (marks && (nearAffiliation || (marks.length > 1 && /[,，、]/.test(src)))) return true;
-  const names = src.split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
+export function isAffiliationLike(src: string): boolean {
+  const t = src.trim();
+  if (!t || t.length > 4000) return false;
+  if (!AFFILIATION_RE.test(t)) return false;
+  if (PROSE_AFFILIATION_VETO_RE.test(t)) return false;
+  if (ABSTRACT_INLINE_RE.test(t) || /\babstract\s*[:：.—-]/i.test(t)) return false;
+
+  if (t.length >= 460) {
+    const supMatches = t.match(/<sup>[\d,*†‡§¶✉\uFE0F\s]{1,12}<\/sup>|[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu) ?? [];
+    const affMatches = t.match(AFFILIATION_GLOBAL_RE) ?? [];
+    const lineCount = t.split(/\r?\n/).filter((l) => l.trim()).length;
+    if (supMatches.length < 2 && affMatches.length < 2 && lineCount < 2) {
+      return false;
+    }
+  }
+
+  const hasLeadingMarker =
+    /^(?:<sup>[\d,*†‡§¶a-z\s]{1,12}<\/sup>|[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡]+|\d+[.)]?\s+)/iu.test(t);
+  if (/[a-z]\.$/i.test(t) && !/,/.test(t) && !hasLeadingMarker) return false;
+  return true;
+}
+
+export function isSequentialAffiliationContinuation(
+  prev: SourceBlock | undefined,
+  cur: SourceBlock
+): boolean {
+  if (!prev || prev.page !== cur.page) return false;
+  const t = cur.src.trim();
+  if (!t || t.length >= 280) return false;
+  if (
+    PROSE_AFFILIATION_VETO_RE.test(t) ||
+    CONTACT_LABEL_RE.test(t) ||
+    AUTHOR_FOOTNOTE_RE.test(t) ||
+    EMAIL_RE.test(t) ||
+    FRONT_DATE_RE.test(t)
+  ) {
+    return false;
+  }
+  const curNum = leadingSupNumber(t);
+  if (curNum === null) return false;
+  const prevNum = leadingSupNumber(prev.src);
+  const followsPrev =
+    (prevNum !== null && curNum === prevNum + 1) || prev.role === 'affiliation';
+  if (!followsPrev) return false;
+  return /,/.test(t) || AFFILIATION_RE.test(t);
+}
+
+export function isBylineLike(src: string, nearAffiliation: boolean): boolean {
+  const t = src.trim();
+  if (!t || t.length > 2000 || /[!?。]|[a-z]{3,}\.\s+[A-Z]/.test(t)) return false;
+  if (/^(?:authors?\s*[:：]|作者[：:])/i.test(t)) return true;
+
+  // Hard vetoes before checking superscript marks (prevents affiliation/email footnotes from posing as authors)
+  if (isAffiliationLike(t) || AFFILIATION_RE.test(t)) return false;
+  if (/^(?:<sup>[\d,*†‡§¶✉\uFE0F ]{1,12}<\/sup>|[¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§¶✉\uFE0F]+)\s*/u.test(t)) {
+    return false;
+  }
+  if (
+    CONTACT_LABEL_RE.test(t) ||
+    AUTHOR_FOOTNOTE_RE.test(t) ||
+    FRONT_DATE_RE.test(t) ||
+    EMAIL_RE.test(t)
+  ) {
+    return false;
+  }
+
+  const marks = t.match(/<sup>[\d,*†‡§¶✉\uFE0F ]{1,12}<\/sup>|[\p{L}][¹²³⁴⁵⁶⁷⁸⁹*†‡✉\d]+/gu);
+  if (t.length > 650) {
+    return Boolean(marks && marks.length >= 3 && /[,，、]/.test(t));
+  }
+  if (marks && (nearAffiliation || (marks.length > 1 && /[,，、]/.test(t)))) return true;
+  const names = t.split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
   if (names.length < 2 && !nearAffiliation) return false;
   return (
     names.length > 0 &&
@@ -295,6 +385,94 @@ function isBylineLike(src: string, nearAffiliation: boolean): boolean {
       );
     })
   );
+}
+
+function splitInlineSuperscriptItems(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed) return [];
+  const parts = trimmed.split(INLINE_SUP_SPLIT_RE).map((p) => p.trim()).filter(Boolean);
+  return parts.length >= 2 ? parts : [trimmed];
+}
+
+function isFigureSublabelLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return true;
+  if (FIGURE_CAPTION_HEAD_RE.test(t) || TABLE_CAPTION_HEAD_RE.test(t)) return false;
+
+  // Pure subpanel labels: a, C, (a), a), [a], (i)-(vii), a, b, a–c
+  if (/^[(\[]?[A-Za-z][)\].]?$/.test(t)) return true;
+  if (/^[(\[](?:i{1,3}|iv|v|vi{0,2})[)\]]$/i.test(t)) return true;
+  if (/^[(\[]?[A-Za-z]\s*[,/&–—-]\s*[A-Za-z][)\]]?$/.test(t)) return true;
+
+  // Pure OCR artifacts / single-stroke glyphs / 1-2 bare digits
+  if (/^(?:\d{1,2}|[一丨丶丿乙—–\-_|｜/\\「」『』\[\](){}.,:;•·~+*=<>°′″]+)$/.test(t)) {
+    return true;
+  }
+
+  // Math-only axis labels with optional unit, e.g. "$B _ { \perp }$ (T)"
+  if (/\$[^$]+\$/.test(t)) {
+    const stripped = t
+      .replace(/\$[^$]*\$/g, ' ')
+      .replace(/<\/?(?:sup|sub)>/gi, ' ')
+      .replace(/\([A-Za-z0-9μµΩÅ°/%^.\-/\s]{1,12}\)/g, ' ');
+    if (!/\p{L}/u.test(stripped)) return true;
+  }
+
+  return false;
+}
+
+function isContextualPlotTagLine(line: string): boolean {
+  const t = line.trim();
+  if (isFigureSublabelLine(t)) return true;
+  // Short alphanumeric device/panel code, e.g. T2, SC1
+  if (/^[A-Za-z]{1,3}[-_]?\d{1,3}[A-Za-z]?$/.test(t)) return true;
+  // Bare scale-bar measurement, e.g. 10 μm, 3 nm, 0.5 T
+  if (/^\d+(?:\.\d+)?\s*(?:nm|μm|µm|um|mm|cm|pm|Å|mK|K|T|mT|V|mV|eV|meV|GHz|MHz|kHz|Hz)$/i.test(t)) {
+    return true;
+  }
+  // Short axis equation, e.g. D/ε0 = 1.015V/nm
+  if (
+    t.length <= 32 &&
+    /^[A-Za-zΔδεαβγθφμνρσΩ][A-Za-z0-9_/\\^()₀-₉⁰-⁹.\s]{0,12}\s*[=≈<>]\s*[-+]?\d[\d.,eE×x^−\-]*\s*[A-Za-zμµΩÅ/%·\-]{0,10}$/u.test(
+      t
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function cleanFigureCaptionText(src: string, pageHasSubstantiveCaption: boolean): string {
+  const lines = src.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return '';
+  const kept = lines.filter((line) => !isFigureSublabelLine(line));
+  if (kept.length === 0) return '';
+  const hasHeader = kept.some(
+    (l) => FIGURE_CAPTION_HEAD_RE.test(l) || TABLE_CAPTION_HEAD_RE.test(l)
+  );
+  if (pageHasSubstantiveCaption && !hasHeader && kept.every((l) => isContextualPlotTagLine(l))) {
+    return '';
+  }
+  return kept.join('\n');
+}
+
+function isCaptionSubpanelContinuation(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (/^[a-z]/.test(t)) return true;
+  if (/^\$[^$]/.test(t)) return true;
+  if (/^[,;)\]]/.test(t)) return true;
+  if (/^(?:[a-z](?:\s*[,–—-]\s*[a-z])?\s*[,.)]|\([a-z]\))\s+/.test(t)) return true;
+  return false;
+}
+
+function unionBBox(a: BBox, b: BBox): BBox {
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
 }
 
 // --- Math-Safe Masking Helper ---
@@ -865,7 +1043,10 @@ function isTwoColumnWrap(prev: SourceBlock, next: SourceBlock): boolean {
 function isFloatingIntervening(b: SourceBlock): boolean {
   if (b.type === 'figure_caption' || b.type === 'table') return true;
   if (b.type === 'footnote' && (!b.bbox || b.bbox[1] >= 700)) return true;
-  if (b.type === 'text' && !b.role && CAPTION_BLOCK_RE.test(b.src.trim())) return true;
+  if (b.type === 'text' && !b.role) {
+    const t = b.src.trim();
+    if (FIGURE_CAPTION_HEAD_RE.test(t) || TABLE_CAPTION_HEAD_RE.test(t)) return true;
+  }
   return false;
 }
 
@@ -903,6 +1084,9 @@ export function restructureDocumentBlocks(
       hasPacs: false,
       mergedParagraphs: 0,
       repairedTocEntries: 0,
+      droppedCaptionNoise: 0,
+      mergedCaptions: 0,
+      relocatedAffiliations: 0,
     };
   }
 
@@ -910,14 +1094,37 @@ export function restructureDocumentBlocks(
   const running = options.runningBlocks ?? new Set<SourceBlock>();
   const refsStartIdx = findRealReferencesStart(blocks);
 
+  // Pre-scan pages that carry at least one substantive figure caption (for Tier-2 plot-tag filtering)
+  const pagesWithSubstantiveCaption = new Set<number>();
+  for (const b of blocks) {
+    if (b.type !== 'figure_caption') continue;
+    if (running.has(b) || b.role === 'running') continue;
+    const lines = b.src.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const hasSubstantive = lines.some((l) => {
+      if (FIGURE_CAPTION_HEAD_RE.test(l) || TABLE_CAPTION_HEAD_RE.test(l)) return true;
+      if (isFigureSublabelLine(l) || l.length < 24) return false;
+      const wordCount = l.split(/\s+/).filter((w) => /[A-Za-z]{2,}/.test(w)).length;
+      const cjkCount = (l.match(/[\u4e00-\u9fff]/g) ?? []).length;
+      return wordCount >= 2 || cjkCount >= 6;
+    });
+    if (hasSubstantive) pagesWithSubstantiveCaption.add(b.page);
+  }
+
   // =========================================================================
   // Stage 1: Metadata Extraction, Line-Level Footnote Stripping & Noise Drop
   // =========================================================================
   const contactItems: ExtractedMetaItem[] = [];
   const contactSeen = new Set<string>();
   let contactHadLinePeel = false;
+  const relocatedAffItems: ExtractedMetaItem[] = [];
+  const affSeen = new Set<string>();
+  const frontDateItems: ExtractedMetaItem[] = [];
+  const dateSeen = new Set<string>();
+  let dateHadLinePeel = false;
   let doiItem: ExtractedMetaItem | undefined;
   let pacsItem: ExtractedMetaItem | undefined;
+  let droppedCaptionNoise = 0;
+  let relocatedAffiliations = 0;
   const syntheticBlocks = new Set<SourceBlock>();
 
   const pushContact = (line: string, source: SourceBlock) => {
@@ -927,6 +1134,24 @@ export function restructureDocumentBlocks(
     if (contactSeen.has(key)) return;
     contactSeen.add(key);
     contactItems.push({ value: cleaned, source });
+  };
+
+  const pushRelocatedAff = (line: string, source: SourceBlock) => {
+    const cleaned = cleanLineWhitespace(line);
+    if (!cleaned) return;
+    const key = normalizeContactKey(cleaned);
+    if (affSeen.has(key)) return;
+    affSeen.add(key);
+    relocatedAffItems.push({ value: cleaned, source });
+  };
+
+  const pushFrontDate = (line: string, source: SourceBlock) => {
+    const cleaned = cleanLineWhitespace(line);
+    if (!cleaned) return;
+    const key = normalizeContactKey(cleaned);
+    if (dateSeen.has(key)) return;
+    dateSeen.add(key);
+    frontDateItems.push({ value: cleaned, source });
   };
 
   const stage1: AnnotatedBlock[] = [];
@@ -941,10 +1166,52 @@ export function restructureDocumentBlocks(
     const isRefArea = i >= refsStartIdx || b.role === 'reference';
     const text = b.src.trim();
 
-    if (isBodyStartBlock(b)) sawBodyStart = true;
+    if (
+      isBodyStartBlock(b) ||
+      (!isRun &&
+        !isRefArea &&
+        b.type === 'text' &&
+        !b.role &&
+        text.length > 120 &&
+        !isAffiliationLike(text) &&
+        !isBylineLike(text, false) &&
+        !FRONT_DATE_RE.test(text))
+    ) {
+      sawBodyStart = true;
+    }
+
+    // Drop front-matter publisher UI badges (e.g. "Check for updates")
+    if (
+      !isRefArea &&
+      b.page === firstContentPage &&
+      !sawBodyStart &&
+      b.type !== 'heading' &&
+      FRONT_UI_BADGE_RE.test(text)
+    ) {
+      pendingStrip = true;
+      continue;
+    }
+
+    // Clean figure_caption blocks (remove orphan panel labels and strip glued leading/trailing labels)
+    if (b.type === 'figure_caption') {
+      if (isRun) {
+        pendingStrip = true;
+        continue;
+      }
+      const cleaned = cleanFigureCaptionText(b.src, pagesWithSubstantiveCaption.has(b.page));
+      if (!cleaned) {
+        droppedCaptionNoise++;
+        pendingStrip = true;
+        continue;
+      }
+      const updatedCap: SourceBlock = cleaned !== text ? { ...b, src: cleaned } : b;
+      stage1.push({ block: updatedCap, hadInterveningStrip: pendingStrip });
+      pendingStrip = false;
+      continue;
+    }
 
     // Non-text structural blocks pass straight through (unless flagged running)
-    if (b.type === 'equation' || b.type === 'code' || b.type === 'table' || b.type === 'figure_caption') {
+    if (b.type === 'equation' || b.type === 'code' || b.type === 'table') {
       if (isRun) {
         pendingStrip = true;
         continue;
@@ -965,6 +1232,32 @@ export function restructureDocumentBlocks(
       continue;
     }
 
+    // Relocate misplaced page-bottom affiliation footnotes (Nature / Science / PNAS style)
+    if (
+      !isRun &&
+      b.type !== 'heading' &&
+      b.page === firstContentPage &&
+      (sawBodyStart || Boolean(b.bbox && b.bbox[1] >= 740)) &&
+      (b.role === 'affiliation' || isAffiliationLike(text))
+    ) {
+      const rawLines = b.src.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const parts = rawLines.flatMap((l) => splitInlineSuperscriptItems(l));
+      for (const item of parts) {
+        if (
+          isLikelyAuthorEmailLine(item, b, firstContentPage, false) ||
+          isLikelyAuthorNoteLine(item, b, true)
+        ) {
+          pushContact(item, b);
+          contactHadLinePeel = true;
+        } else {
+          pushRelocatedAff(item, b);
+        }
+      }
+      relocatedAffiliations++;
+      pendingStrip = true;
+      continue;
+    }
+
     // Handle split 2-block PACS: ["PACS numbers:", "74.20.-z, 74.25.-q"]
     if (PACS_LABEL_ONLY_RE.test(text) && i + 1 < blocks.length) {
       const nextText = blocks[i + 1].src.trim();
@@ -977,7 +1270,7 @@ export function restructureDocumentBlocks(
       }
     }
 
-    // Inspect line-by-line so emails/DOI/PACS glued to prose or affiliation are cleanly peeled off
+    // Inspect line-by-line so emails/DOI/PACS/dates glued to prose or affiliation are cleanly peeled off
     const lines = b.src.split(/\r?\n/);
     const keptLines: string[] = [];
     let peeledAny = false;
@@ -987,6 +1280,9 @@ export function restructureDocumentBlocks(
       b.role === 'metadata' ||
       /^(?:doi|digital\s+object\s+identifier|pacs)\b/i.test(text) ||
       Boolean(b.bbox && b.bbox[1] >= 740 && b.page <= firstContentPage + 1);
+
+    const canExtractFrontDate =
+      !isRun && b.page === firstContentPage && !sawBodyStart && i < 20 && b.type !== 'heading';
 
     for (let li = 0; li < lines.length; li++) {
       let line = lines[li].trim();
@@ -1023,7 +1319,15 @@ export function restructureDocumentBlocks(
         }
       }
 
-      // 1c. Extract author emails / correspondence / author-note footnotes
+      // 1c. Extract front-matter publication dates (Received / Accepted / Published online)
+      if (!consumed && canExtractFrontDate && FRONT_DATE_RE.test(line)) {
+        pushFrontDate(line, b);
+        if (lines.length > 1) dateHadLinePeel = true;
+        peeledAny = true;
+        consumed = true;
+      }
+
+      // 1d. Extract author emails / correspondence / author-note footnotes
       if (!consumed) {
         if (isLikelyAuthorEmailLine(line, b, firstContentPage, isRun)) {
           pushContact(line, b);
@@ -1309,16 +1613,95 @@ export function restructureDocumentBlocks(
   }
 
   // =========================================================================
-  // Stage 3: Cross-Page & Cross-Column Natural Paragraph Merging
+  // Stage 3a: Split Figure Caption Merging (runs across full doc, incl. post-Ref Extended Data)
   // =========================================================================
-  const refsInStage2 = findRealReferencesStart(stage2.map((a) => a.block));
+  let mergedCaptions = 0;
+  const absorbedCaptionIndices = new Set<number>();
+  const updatedCaptions = new Map<number, SourceBlock>();
+
+  for (let i = 0; i < stage2.length; i++) {
+    if (absorbedCaptionIndices.has(i)) continue;
+    const startBlock = stage2[i].block;
+    if (startBlock.role === 'reference') continue;
+    if (startBlock.type !== 'figure_caption') continue;
+    if (!FIGURE_CAPTION_HEAD_RE.test(startBlock.src.trim())) continue;
+
+    let cur = startBlock;
+    let hadInterveningNonCaption = false;
+    let didMerge = false;
+
+    for (let j = i + 1; j < stage2.length; j++) {
+      if (absorbedCaptionIndices.has(j)) continue;
+      const cand = stage2[j].block;
+      if (cand.role === 'reference') break;
+      if (cand.page > cur.page + 1) break;
+
+      if (cand.type !== 'figure_caption') {
+        if (cand.page > cur.page) break;
+        hadInterveningNonCaption = true;
+        continue;
+      }
+
+      const candText = cand.src.trim();
+      if (FIGURE_CAPTION_HEAD_RE.test(candText) || TABLE_CAPTION_HEAD_RE.test(candText)) {
+        break;
+      }
+
+      const shouldMerge =
+        cand.page === cur.page
+          ? !endsWithTerminalSentence(cur.src) ||
+            !hadInterveningNonCaption ||
+            isCaptionSubpanelContinuation(candText)
+          : !endsWithTerminalSentence(cur.src) && shouldMergeParagraphs(cur, cand);
+
+      if (!shouldMerge) break;
+
+      cur = {
+        ...cur,
+        src: mergeCrossPageText(cur.src, cand.src),
+        ...(cur.page === cand.page && cur.bbox && cand.bbox
+          ? { bbox: unionBBox(cur.bbox, cand.bbox) }
+          : {}),
+      };
+      absorbedCaptionIndices.add(j);
+      mergedCaptions++;
+      didMerge = true;
+      hadInterveningNonCaption = false;
+    }
+
+    if (didMerge) {
+      updatedCaptions.set(i, cur);
+    }
+  }
+
+  const stage2b: AnnotatedBlock[] = [];
+  let carryCaptionStrip = false;
+  for (let i = 0; i < stage2.length; i++) {
+    if (absorbedCaptionIndices.has(i)) {
+      carryCaptionStrip = true;
+      continue;
+    }
+    const ann = stage2[i];
+    const block = updatedCaptions.get(i) ?? ann.block;
+    stage2b.push({
+      ...ann,
+      block,
+      hadInterveningStrip: ann.hadInterveningStrip || carryCaptionStrip,
+    });
+    carryCaptionStrip = false;
+  }
+
+  // =========================================================================
+  // Stage 3b: Cross-Page & Cross-Column Natural Paragraph Merging
+  // =========================================================================
+  const refsInStage2 = findRealReferencesStart(stage2b.map((a) => a.block));
   const stage3: SourceBlock[] = [];
   let mergedParagraphs = 0;
   let inBodyForMerge = false;
   let idx = 0;
 
-  while (idx < stage2.length) {
-    const curAnn = stage2[idx];
+  while (idx < stage2b.length) {
+    const curAnn = stage2b[idx];
     let cur = curAnn.block;
 
     if (isBodyStartBlock(cur)) inBodyForMerge = true;
@@ -1356,7 +1739,7 @@ export function restructureDocumentBlocks(
       let steps = 0;
 
       while (probe < refsInStage2 && steps < 6) {
-        const nextAnn = stage2[probe];
+        const nextAnn = stage2b[probe];
         if (nextAnn.hadInterveningStrip) hadStrip = true;
         if (isFloatingIntervening(nextAnn.block)) {
           skipped.push(nextAnn.block);
@@ -1368,7 +1751,7 @@ export function restructureDocumentBlocks(
       }
 
       if (probe >= refsInStage2) break;
-      const nextAnn = stage2[probe];
+      const nextAnn = stage2b[probe];
       const next = nextAnn.block;
       if (nextAnn.hadInterveningStrip) hadStrip = true;
 
@@ -1400,7 +1783,8 @@ export function restructureDocumentBlocks(
   }
 
   // =========================================================================
-  // Stage 4: Unified Metadata Placement
+  // Stage 4: Unified Front-Matter Placement
+  // Order: Title -> Authors -> Affiliations -> Contacts/Notes -> DOI/PACS -> Dates -> Abstract -> TOC -> Body
   // =========================================================================
   const finalBlocks = [...stage3];
 
@@ -1412,6 +1796,7 @@ export function restructureDocumentBlocks(
   let abstractInlineIdx = -1;
   let tocStartIdx = -1;
   let introHeadingIdx = -1;
+  let firstProseIdx = -1;
 
   const landmarkLimit = Math.min(finalBlocks.length, 30);
   for (let i = 0; i < landmarkLimit; i++) {
@@ -1434,40 +1819,90 @@ export function restructureDocumentBlocks(
     if (introHeadingIdx < 0 && BODY_INTRO_RE.test(t)) {
       introHeadingIdx = i;
     }
+    if (
+      firstProseIdx < 0 &&
+      b.page === firstContentPage &&
+      b.type === 'text' &&
+      !b.role &&
+      t.length > 120 &&
+      !isAffiliationLike(t) &&
+      !isBylineLike(t, false) &&
+      !FRONT_DATE_RE.test(t)
+    ) {
+      firstProseIdx = i;
+    }
 
     const beforeAbstract =
       (abstractHeadingIdx < 0 || i < abstractHeadingIdx) &&
       (abstractInlineIdx < 0 || i < abstractInlineIdx) &&
       (tocStartIdx < 0 || i < tocStartIdx) &&
-      (introHeadingIdx < 0 || i < introHeadingIdx);
+      (introHeadingIdx < 0 || i < introHeadingIdx) &&
+      (firstProseIdx < 0 || i < firstProseIdx);
 
     if (beforeAbstract && b.page === firstContentPage) {
       if (titleIdx < 0 && b.type === 'heading' && !FRONT_DATE_RE.test(t)) {
         titleIdx = i;
-      } else if (b.role === 'affiliation' || (i !== titleIdx && isAffiliationLike(t))) {
+      } else if (
+        b.role === 'affiliation' ||
+        (i !== titleIdx &&
+          (isAffiliationLike(t) ||
+            isSequentialAffiliationContinuation(
+              lastAffiliationIdx >= 0 ? finalBlocks[lastAffiliationIdx] : undefined,
+              b
+            )))
+      ) {
         lastAffiliationIdx = i;
-      } else if (b.role === 'author' || (i !== titleIdx && lastAffiliationIdx < 0 && isBylineLike(t, true))) {
+      } else if (
+        b.role === 'author' ||
+        (i !== titleIdx && lastAffiliationIdx < 0 && isBylineLike(t, true))
+      ) {
         lastAuthorIdx = i;
       }
     }
   }
 
-  // Insert Author Contact block: after affiliation (before Abstract)
-  let contactInsertOffset = 0;
-  if (contactItems.length > 0) {
-    let insertAt = 0;
-    if (lastAffiliationIdx >= 0) {
-      insertAt = lastAffiliationIdx + 1;
-    } else if (lastAuthorIdx >= 0) {
-      insertAt = lastAuthorIdx + 1;
-    } else if (abstractHeadingIdx >= 0) {
-      insertAt = abstractHeadingIdx;
-    } else if (abstractInlineIdx >= 0) {
-      insertAt = abstractInlineIdx;
-    } else if (titleIdx >= 0) {
-      insertAt = titleIdx + 1;
-    }
+  const shiftLandmarks = (at: number) => {
+    if (abstractHeadingIdx >= at) abstractHeadingIdx += 1;
+    if (abstractInlineIdx >= at) abstractInlineIdx += 1;
+    if (tocStartIdx >= at) tocStartIdx += 1;
+    if (introHeadingIdx >= at) introHeadingIdx += 1;
+    if (firstProseIdx >= at) firstProseIdx += 1;
+  };
 
+  const frontInsertFallback = (): number => {
+    if (lastAffiliationIdx >= 0) return lastAffiliationIdx + 1;
+    if (lastAuthorIdx >= 0) return lastAuthorIdx + 1;
+    if (abstractHeadingIdx >= 0) return abstractHeadingIdx;
+    if (abstractInlineIdx >= 0) return abstractInlineIdx;
+    if (firstProseIdx >= 0) return firstProseIdx;
+    if (tocStartIdx >= 0) return tocStartIdx;
+    if (introHeadingIdx >= 0) return introHeadingIdx;
+    if (titleIdx >= 0) return titleIdx + 1;
+    return 0;
+  };
+
+  // 4.1 Insert relocated page-bottom affiliations (after existing affiliations/authors, before abstract)
+  if (relocatedAffItems.length > 0) {
+    const insertAt = frontInsertFallback();
+    const srcBlock = relocatedAffItems[0].source;
+    const affBlock: SourceBlock = {
+      id: srcBlock.id,
+      page: srcBlock.page,
+      type: 'text',
+      role: 'affiliation',
+      ...(srcBlock.bbox ? { bbox: srcBlock.bbox } : {}),
+      src: relocatedAffItems.map((a) => a.value).join('  \n'),
+    };
+    syntheticBlocks.add(affBlock);
+    finalBlocks.splice(insertAt, 0, affBlock);
+    lastAffiliationIdx = insertAt;
+    shiftLandmarks(insertAt);
+  }
+
+  // 4.2 Insert author contact / note block (after affiliations/authors, before DOI & Abstract)
+  let lastContactIdx = -1;
+  if (contactItems.length > 0) {
+    const insertAt = frontInsertFallback();
     const srcBlock = contactItems[0].source;
     const origIdx = blocks.indexOf(srcBlock);
     const keepUnmodified =
@@ -1490,16 +1925,12 @@ export function restructureDocumentBlocks(
 
     if (!keepUnmodified) syntheticBlocks.add(contactBlock);
     finalBlocks.splice(insertAt, 0, contactBlock);
-    contactInsertOffset = 1;
-
-    // Shift subsequent landmark indices
-    if (abstractHeadingIdx >= insertAt) abstractHeadingIdx += 1;
-    if (abstractInlineIdx >= insertAt) abstractInlineIdx += 1;
-    if (tocStartIdx >= insertAt) tocStartIdx += 1;
-    if (introHeadingIdx >= insertAt) introHeadingIdx += 1;
+    lastContactIdx = insertAt;
+    shiftLandmarks(insertAt);
   }
 
-  // Insert DOI / PACS block: after Abstract, before TOC / Introduction
+  // 4.3 Insert DOI / PACS block (right after contact / affiliations / authors, before Dates & Abstract)
+  let lastDoiIdx = -1;
   if (doiItem || pacsItem) {
     const lines: string[] = [];
     if (doiItem) lines.push(doiItem.value);
@@ -1514,63 +1945,44 @@ export function restructureDocumentBlocks(
       src: lines.join('  \n'),
     };
 
-    let insertAt = -1;
-    if (abstractHeadingIdx >= 0) {
-      let j = abstractHeadingIdx + 1;
-      const stop = tocStartIdx >= 0 ? tocStartIdx : introHeadingIdx >= 0 ? introHeadingIdx : Math.min(finalBlocks.length, abstractHeadingIdx + 5);
-      while (j < stop) {
-        const cb = finalBlocks[j];
-        if (cb.type === 'heading' || cb.role === 'toc' || TOC_HEADING_RE.test(cb.src.trim()) || BODY_INTRO_RE.test(cb.src.trim())) {
-          break;
-        }
-        if (cb.type === 'text' || cb.type === 'equation') {
-          j++;
-          if (/^(?:keywords?|index\s+terms?|关键词|关键字)\s*[:：]/i.test(cb.src.trim())) break;
-        } else {
-          break;
-        }
-      }
-      insertAt = j;
-    } else if (abstractInlineIdx >= 0) {
-      insertAt = abstractInlineIdx + 1;
-      if (
-        insertAt < finalBlocks.length &&
-        /^(?:keywords?|index\s+terms?|关键词|关键字)\s*[:：]/i.test(finalBlocks[insertAt].src.trim())
-      ) {
-        insertAt++;
-      }
-    } else if (tocStartIdx >= 0) {
-      insertAt = tocStartIdx;
-    } else if (introHeadingIdx >= 0) {
-      insertAt = introHeadingIdx;
-    } else {
-      // PRL / Nature letters with neither explicit Abstract nor Introduction headings:
-      // place right after the first prose abstract paragraph following affiliations/front-date/contact.
-      const startSearch = Math.max(
-        lastAffiliationIdx >= 0 ? lastAffiliationIdx + 1 : 0,
-        lastAuthorIdx >= 0 ? lastAuthorIdx + 1 : 0,
-        titleIdx >= 0 ? titleIdx + 1 : 0,
-        contactInsertOffset
-      );
-      let j = startSearch;
-      while (j < Math.min(finalBlocks.length, startSearch + 6)) {
-        const cb = finalBlocks[j];
-        const ct = cb.src.trim();
-        if (cb.role === 'metadata' || FRONT_DATE_RE.test(ct) || cb.role === 'affiliation' || cb.role === 'author') {
-          j++;
-          continue;
-        }
-        if (cb.type === 'text' && ct.length >= 100) {
-          insertAt = j + 1;
-          break;
-        }
-        break;
-      }
-      if (insertAt < 0) insertAt = Math.min(finalBlocks.length, startSearch);
-    }
-
+    const insertAt = lastContactIdx >= 0 ? lastContactIdx + 1 : frontInsertFallback();
     syntheticBlocks.add(metaBlock);
     finalBlocks.splice(insertAt, 0, metaBlock);
+    lastDoiIdx = insertAt;
+    shiftLandmarks(insertAt);
+  }
+
+  // 4.4 Insert front-matter dates (Received / Accepted / Published online) right after DOI, before Abstract
+  if (frontDateItems.length > 0) {
+    const insertAt =
+      lastDoiIdx >= 0
+        ? lastDoiIdx + 1
+        : lastContactIdx >= 0
+          ? lastContactIdx + 1
+          : frontInsertFallback();
+    const srcBlock = frontDateItems[0].source;
+    const origIdx = blocks.indexOf(srcBlock);
+    const keepUnmodified =
+      frontDateItems.length === 1 &&
+      !dateHadLinePeel &&
+      !srcBlock.role &&
+      origIdx === insertAt &&
+      srcBlock.src.trim() === frontDateItems[0].value;
+
+    const dateBlock: SourceBlock = keepUnmodified
+      ? srcBlock
+      : {
+          id: srcBlock.id,
+          page: srcBlock.page,
+          type: 'text',
+          role: 'metadata',
+          ...(srcBlock.bbox ? { bbox: srcBlock.bbox } : {}),
+          src: frontDateItems.map((d) => d.value).join('  \n'),
+        };
+
+    if (!keepUnmodified) syntheticBlocks.add(dateBlock);
+    finalBlocks.splice(insertAt, 0, dateBlock);
+    shiftLandmarks(insertAt);
   }
 
   return {
@@ -1580,5 +1992,8 @@ export function restructureDocumentBlocks(
     hasPacs: Boolean(pacsItem),
     mergedParagraphs,
     repairedTocEntries,
+    droppedCaptionNoise,
+    mergedCaptions,
+    relocatedAffiliations,
   };
 }

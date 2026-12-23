@@ -353,6 +353,7 @@ function shouldSkipElement(el: Element): boolean {
   return (
     hasClass(el, 'zmt-page-pill') ||
     hasClass(el, 'zmt-block-pending') ||
+    hasClass(el, 'zmt-block-status') ||
     hasClass(el, 'katex-mathml')
   );
 }

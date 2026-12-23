@@ -1,13 +1,17 @@
 import type { CoverPageDecision, PaperContext, SourceBlock } from '../types.js';
 import { detectCoverPages } from './coverPage.js';
-import { restructureDocumentBlocks } from './documentRestructure.js';
+import {
+  FRONT_DATE_RE,
+  isAffiliationLike,
+  isBylineLike,
+  isSequentialAffiliationContinuation,
+  restructureDocumentBlocks,
+} from './documentRestructure.js';
 
 const REFERENCES = /^(?:(?:\d+(?:\.\d+)*|[ivxlcdm]+)[.)]?\s+)?(?:references(?: cited)?|literature cited|works cited|bibliography|références(?: bibliographiques)?|bibliographie|referencias(?: bibliográficas)?|referências|literaturverzeichnis|参考文献|參考文獻|引用文献|参考资料)\s*[:：.]?$/i;
 const BODY_START = /^(?:(?:\d+|[ivxlcdm]+)[.)]?\s+)?(?:(?:abstract|summary|résumé|resumen|resumo|introduction|keywords?|background)(?=\s|[:：.—-]|$)|摘\s*要|关键词|引言|绪论|緒論|要旨)/i;
 const BACK_SECTION = /^(?:appendi(?:x|ces)|supplement(?:ary)?(?: materials?)?|supporting information|acknowledg(?:e)?ments?|author contributions|data availability|funding|conflicts? of interest|notes?)\b|^(?:附录|附錄|致谢|致謝|补充材料)/i;
-const AFFILIATION = /(?:^|[^\p{L}])(?:universit(?:y|ies|ät|é|à|eit)|universidad(?:e)?|institut(?:e|o)?|department|school of|faculty of|laborator(?:y|ies|io)|hospital|college|academy of|research (?:cent(?:er|re)|institute)|centre for|centro de)(?!\p{L})|大学|大學|研究所|研究院|科学院|医院|醫院|学院|學院/iu;
 const CONTACT = /^[\\*†‡,\s]*(?:(?:e-?mail(?: address)?|correspond(?:ing author|ence)(?: to)?|通讯作者)\s*[:：]?\s*)?[\w.+%-]+@[\w.-]+\.\w+[.,;]?$/i;
-const FRONT_DATE = /^\(?(?:received|submitted|accepted|published(?: online)?|available online|收稿日期|接收日期)[ :：].{0,190}\d{4}\s*[).。]?\s*$/i;
 const IDENTIFIER = /^(?:(?:doi\s*[:：]?\s*|https?:\/\/(?:dx\.)?doi\.org\/)?10\.\d{4,9}\/\S+|(?:orcid\s*[:：]?\s*|https?:\/\/orcid\.org\/)?\d{4}-\d{4}-\d{4}-[\dX]{4}|pacs\s*(?:number(?:\(s\)|s)?|nos?\.?|codes?)?\s*[:：]?\s*\d{2}\.\d{2}\.[-+A-Za-z0-9]{1,4}.*)$/i;
 
 function marginKey(block: SourceBlock): string | undefined {
@@ -49,27 +53,6 @@ function runningBlocks(blocks: SourceBlock[], firstContentPage: number): Set<Sou
   return result;
 }
 
-function looksLikeByline(src: string, nearAffiliation: boolean): boolean {
-  if (src.length > 650 || /[!?。]|[a-z]{3,}\.\s+[A-Z]/.test(src)) return false;
-  if (/^(?:authors?\s*[:：]|作者[：:])/i.test(src)) return true;
-  const marks = src.match(/<sup>[\d,*†‡ ]{1,12}<\/sup>|[\p{L}][¹²³⁴⁵⁶⁷⁸⁹*†‡\d]+/gu);
-  if (marks && (nearAffiliation || (marks.length > 1 && /[,，、]/.test(src)))) return true;
-  const names = src.split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
-  if (names.length < 2 && !nearAffiliation) return false;
-  return names.length > 0 && names.every((name) => {
-    if (/^[\p{Script=Han}]{2,5}$/u.test(name)) return true;
-    const parts = name.trim().split(/\s+/);
-    return parts.length >= 2 && parts.length <= 6 &&
-      parts.every((p) => /^(?:\p{Lu}[\p{L}.'’\-]*|van|de|der|von|da|del|di)$/u.test(p));
-  });
-}
-
-function affiliation(src: string): boolean {
-  return src.length < 460 && AFFILIATION.test(src) &&
-    !/[。!?]|\b(?:we|our|this|is|are|was|were|has|have|shows?|using|study|investigat\w*)\b/i.test(src) &&
-    (!/[a-z]\.$/i.test(src) || /,/.test(src));
-}
-
 // Detect a numbered bibliography even when the PDF has no References heading.
 // A leading citation in prose is not sufficient evidence.
 function startsBibliography(blocks: SourceBlock[], index: number): boolean {
@@ -89,10 +72,12 @@ function identifyPreserved(blocks: SourceBlock[], firstContentPage: number): Set
   const keep = new Set<SourceBlock>();
   let front = true;
   let bibliography = false;
+  let lastAffBlock: SourceBlock | undefined;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
     const text = b.src.trim();
     if ((b.role && b.role !== 'toc') || b.type === 'equation' || b.type === 'code') {
+      if (b.role === 'affiliation' && front) lastAffBlock = b;
       keep.add(b);
       continue;
     }
@@ -110,10 +95,14 @@ function identifyPreserved(blocks: SourceBlock[], firstContentPage: number): Set
       continue;
     }
     const next = blocks[i + 1];
-    const nearAffiliation = !!next && (next.role === 'affiliation' || affiliation(next.src));
+    const nearAffiliation = !!next && (next.role === 'affiliation' || isAffiliationLike(next.src));
     // An unmarked first line may be a title about a hospital or university.
     const likelyTitle = i === 0 && !/^(?:authors?\s*[:：]|作者[：:])/i.test(text);
-    if (FRONT_DATE.test(text) || (!likelyTitle && (affiliation(text) || looksLikeByline(text, nearAffiliation)))) {
+    const isAff =
+      !likelyTitle &&
+      (isAffiliationLike(text) || isSequentialAffiliationContinuation(lastAffBlock, b));
+    if (FRONT_DATE_RE.test(text) || isAff || (!likelyTitle && isBylineLike(text, nearAffiliation))) {
+      if (isAff) lastAffBlock = b;
       keep.add(b);
     } else if (text.length > 240 || /[。!?]$|[a-z]\.$/.test(text)) {
       front = false;

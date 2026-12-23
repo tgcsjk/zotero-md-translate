@@ -4,6 +4,8 @@ import {
   detectTocBlockIndices,
   isCopyShortcutEvent,
   MarkdownBlockRenderer,
+  renderMarkdownToHtml,
+  validateKatexFormula,
 } from '../src/markdownPanelView';
 import { SplitPanelManager, type SplitPanelCallbacks } from '../src/splitPanelManager';
 
@@ -138,5 +140,30 @@ describe('copy shortcut detection and in-document TOC detection', () => {
       { role: undefined, type: 'heading' as const, src: 'I. Intro', translated: 'I. 引言' },
     ];
     expect([...detectTocBlockIndices(legacy)]).toEqual([1]);
+  });
+});
+
+describe('KaTeX error validation and marker attributes', () => {
+  it('detects KaTeX syntax errors and passes valid formulas', () => {
+    expect(validateKatexFormula('\\vec{\\pi} - \\vec{k}', false).ok).toBe(true);
+    const badVec = validateKatexFormula('\\Vec{\\pi} - \\Vec{k}', false);
+    expect(badVec.ok).toBe(false);
+    expect(badVec.error).toMatch(/Undefined control sequence|\\Vec/i);
+
+    const dupTag = validateKatexFormula('E = mc^2 \\tag{1}\\tag{1}', true);
+    expect(dupTag.ok).toBe(false);
+    expect(dupTag.error).toMatch(/Multiple \\tag/i);
+  });
+
+  it('stamps zmt-math-has-error and per-block math indices on broken formulas only', () => {
+    const html = renderMarkdownToHtml('正常 $x^2$ 与错误 $\\Vec{\\pi}$ 以及块公式：\n$$\nE = mc^2 \\tag{1}\\tag{1}\n$$');
+    expect(html).toContain('data-zmt-math="inline" data-zmt-math-index="0"');
+    expect(html).toContain('class="zmt-math-inline" data-zmt-math="inline" data-zmt-math-index="0"');
+    expect(html).toContain('class="zmt-math-inline zmt-math-has-error" data-zmt-math="inline" data-zmt-math-index="1"');
+    expect(html).toContain('class="zmt-math-block zmt-math-has-error" data-zmt-math="block" data-zmt-math-index="2"');
+    expect(html).toContain('data-zmt-math-error=');
+    // Subsequent block render resets math index to 0 cleanly
+    const second = renderMarkdownToHtml('新段 $y = 1$');
+    expect(second).toContain('data-zmt-math="inline" data-zmt-math-index="0"');
   });
 });

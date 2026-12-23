@@ -161,6 +161,44 @@ function parseJsonObjectResponse(content: string): Record<string, string> {
   return result;
 }
 
+export interface BlockContextPair {
+  src?: string;
+  translated?: string;
+}
+
+export interface RetranslateBlocksOptions {
+  paper?: PaperContext;
+  beforeContext?: BlockContextPair[];
+  afterContext?: BlockContextPair[];
+  openingReference?: BlockContextPair;
+  /** True only when original source text is completely unavailable and targets[].src holds existing translated text to polish. */
+  polishMode?: boolean;
+  signal?: AbortSignal;
+  onStatus?: (message: string) => void;
+}
+
+export interface RepairFormulaRequest {
+  mode: 'single-math' | 'raw-snippet';
+  displayMode?: 'inline' | 'block';
+  brokenTex: string;
+  errorMessage?: string;
+  paragraphMarkdown: string;
+  sourceParagraph?: string;
+  paper?: PaperContext;
+  previousAttempt?: { fixed: string; validationError: string };
+}
+
+export interface RepairFormulaResult {
+  fixed: string;
+}
+
+type CompletionResult = {
+  content: string;
+  finishReason?: string;
+  limit?: 'length' | 'timeout';
+  timeoutError?: TranslationTimeoutError;
+};
+
 type BatchResponse = {
   mapping: Record<string, string>;
   limit?: 'length' | 'format' | 'timeout';
@@ -633,16 +671,220 @@ export class OpenAITranslator {
     }
   }
 
-  private async callLLM(
-    batch: SourceBlock[],
-    context: string[],
-    signal?: AbortSignal,
-    onStreamStatus?: (message: string) => void
-  ): Promise<BatchResponse> {
-    const payloadObj = Object.fromEntries(batch.map((b) => [b.id, b.src]));
+  public async retranslateBlocks(
+    targets: SourceBlock[],
+    options?: RetranslateBlocksOptions
+  ): Promise<Record<string, string>> {
+    if (targets.length === 0) return {};
+    const { signal, onStatus, polishMode = false } = options ?? {};
+    if (signal?.aborted) throw new Error('Operation aborted');
+
+    const context: string[] = [];
+    if (options?.paper?.title) context.push('论文题名（主题词线索） ' + options.paper.title);
+    if (options?.paper?.journal) context.push('期刊或出版物 ' + options.paper.journal);
+    if (options?.openingReference?.src && options?.openingReference?.translated) {
+      context.push(
+        '篇首术语参考 ' +
+          JSON.stringify([
+            options.openingReference.src.slice(0, 420),
+            options.openingReference.translated.slice(0, 420),
+          ])
+      );
+    }
+    for (const pair of options?.beforeContext ?? []) {
+      if (pair.src || pair.translated) {
+        context.push(
+          '前文原文与译文 ' +
+            JSON.stringify([(pair.src ?? '').slice(-520), (pair.translated ?? '').slice(-520)])
+        );
+      }
+    }
+    for (const pair of options?.afterContext ?? []) {
+      if (pair.src || pair.translated) {
+        context.push(
+          '后文原文与译文 ' +
+            JSON.stringify([(pair.src ?? '').slice(0, 520), (pair.translated ?? '').slice(0, 520)])
+        );
+      }
+    }
+
+    const systemPrompt = polishMode
+      ? [
+          '你是跨学科学术编辑。当前缺失原文，请结合前后文语境，对所提供的' + this.targetLang + '段落进行重新润色与校对，使其表达自然、严谨、学术准确。',
+          '忠实保留原有语义、否定、限定条件、数值、单位和专名，完整保留 LaTeX 公式、变量、引用编号、代码、Markdown 和 HTML 表格/上下标结构，正确转义 JSON 中的反斜杠。',
+          ...(this.translationPrompt ? ['用户补充的术语与文风要求（在不改变输出格式的前提下遵循）\n' + this.translationPrompt] : []),
+          '只返回一个合法 JSON 对象。每个输入 ID 对应一个非空文本字符串，原样保留键名，不合并、拆分、增删段落，不加解释或代码围栏。',
+        ].join('\n')
+      : [
+          this.buildSystemPrompt(),
+          '现在是局部重新翻译任务：请结合前后文参考语境，严格以待重译块的原文为准重新翻译，保持术语与前后文一致。',
+        ].join('\n');
+
+    const result: Record<string, string> = Object.create(null);
+    let missing = targets;
+    const statusLabel = `重译 ${targets.length} 段`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal?.aborted) throw new Error('Operation aborted');
+      const payloadObj = Object.fromEntries(missing.map((b) => [b.id, b.src]));
+      const userParts: string[] = [];
+      if (context.length) userParts.push('【文献信息与前后文参考（只读）】', ...context, '');
+      userParts.push(
+        polishMode
+          ? '【待润色段落（请返回相同键名的 JSON 对象）】'
+          : '【待重新翻译块（请严格以原文为准，返回相同键名的 JSON 对象）】',
+        JSON.stringify(payloadObj)
+      );
+
+      const completion = await this.requestChatCompletion(
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userParts.join('\n') },
+        ],
+        { signal, onStreamStatus: onStatus, statusLabel, jsonMode: true }
+      );
+      if (completion.limit === 'timeout') {
+        throw (
+          completion.timeoutError ??
+          new TranslationTimeoutError('first_byte', Math.round(this.timeoutMs / 1000), 0)
+        );
+      }
+      if (completion.limit === 'length') {
+        throw new Error('模型输出长度受限，未能完整重译所选段落。请缩小选区或更换支持更长输出的模型。');
+      }
+
+      const cleaned = stripThinkingTags(completion.content);
+      if (!cleaned.trim()) {
+        throw new Error('LLM returned empty content.');
+      }
+      let parsed: Record<string, string>;
+      try {
+        parsed = parseJsonObjectResponse(cleaned);
+      } catch {
+        parsed = completedPairs(cleaned);
+      }
+      missing = missing.filter((b) => {
+        const val = parsed[b.id]?.trim();
+        if (!val) return true;
+        result[b.id] = val;
+        return false;
+      });
+      if (missing.length === 0) return result;
+      if (attempt === 0) onStatus?.(`模型漏返 ${missing.length} 段，正在补译…`);
+    }
+
+    throw new Error(`模型未返回以下段落的重译结果：${missing.map((b) => b.id).join(', ')}`);
+  }
+
+  public async repairFormula(
+    request: RepairFormulaRequest,
+    options?: { signal?: AbortSignal; onStatus?: (message: string) => void }
+  ): Promise<RepairFormulaResult> {
+    const { signal, onStatus } = options ?? {};
+    if (signal?.aborted) throw new Error('Operation aborted');
+
+    const isSingle = request.mode === 'single-math';
+    const systemPrompt = isSingle
+      ? [
+          '你是严谨的 LaTeX / KaTeX 数学公式修复专家。',
+          '你的任务是仅修复给定数学公式中的 LaTeX 语法错误、非法命令、缺失括号、未闭合环境、重复 \\tag 或 OCR 识别错误，使其能被 KaTeX 正确渲染，同时严格保持原有数学含义不变。',
+          '常见 KaTeX 兼容约束：使用 \\vec 代替 \\Vec；移除重复的 \\tag；确保 {}、\\left/\\right、\\begin{...}/\\end{...} 成对闭合；使用 KaTeX 支持的环境（如 aligned、cases、array、pmatrix、bmatrix）。',
+          '严禁改动或输出公式外的正文，不要包含外层 $ 或 $$ 定界符，不要添加任何解释或代码围栏。',
+          '只返回一个合法 JSON 对象：{"fixedTex": "<修复后的纯 LaTeX 公式内容>"}。注意在 JSON 字符串中正确转义反斜杠（例如 \\\\frac、\\\\vec）。',
+        ].join('\n')
+      : [
+          '你是严谨的 Markdown / LaTeX / KaTeX 公式语法修复专家。',
+          '给定一段含有定界符错乱（如漏闭合 $、$ 内侧有多余空格、误拆公式）或 LaTeX 语法错误的原文片段，请仅修复其中的公式定界符（$ / $$）和公式内部 LaTeX 语法，使其能被 KaTeX 正确渲染。',
+          '严禁修改片段中公式以外的任何中文或英文正文文字、标点与含义。',
+          '只返回一个合法 JSON 对象：{"fixedSnippet": "<仅修复公式与定界符后的片段>"}。注意在 JSON 字符串中正确转义反斜杠。',
+        ].join('\n');
+
     const userParts: string[] = [];
-    if (context.length) userParts.push('【文献信息与前文参考（只读）】', ...context, '');
-    userParts.push('【待翻译块（请返回相同键名的 JSON 对象）】', JSON.stringify(payloadObj));
+    if (request.paper?.title) userParts.push(`论文题名：${request.paper.title}`);
+    if (isSingle) {
+      userParts.push(`公式类型：${request.displayMode === 'block' ? '行间块公式 ($$...$$)' : '行内公式 ($...$)'}`);
+      userParts.push(`出错的公式源码：\n${request.brokenTex}`);
+      if (request.errorMessage) {
+        userParts.push(`KaTeX 渲染报错信息：\n${request.errorMessage}`);
+      }
+    } else {
+      userParts.push(`待修复的原始片段：\n${request.brokenTex}`);
+    }
+    userParts.push(`所在段落上下文（只读，请勿改写正文）：\n${request.paragraphMarkdown.slice(0, 3000)}`);
+    if (request.sourceParagraph?.trim()) {
+      userParts.push(`对应英文原文（只读，可用于核对 OCR 漏字或符号错误）：\n${request.sourceParagraph.slice(0, 3000)}`);
+    }
+    if (request.previousAttempt) {
+      userParts.push(
+        `上一次修复尝试仍未能通过 KaTeX 校验：\n尝试结果：${request.previousAttempt.fixed}\nKaTeX 报错：${request.previousAttempt.validationError}\n请针对该报错重新修正并只返回合法 JSON。`
+      );
+    }
+
+    const completion = await this.requestChatCompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userParts.join('\n\n') },
+      ],
+      {
+        signal,
+        onStreamStatus: onStatus,
+        statusLabel: isSingle ? '修复公式' : '修复公式片段',
+        jsonMode: true,
+        temperatureOverride: 0.1,
+      }
+    );
+
+    if (completion.limit === 'timeout') {
+      throw (
+        completion.timeoutError ??
+        new TranslationTimeoutError('first_byte', Math.round(this.timeoutMs / 1000), 0)
+      );
+    }
+    if (completion.limit === 'length') {
+      throw new Error('模型输出长度受限，未能返回完整的修复公式。');
+    }
+
+    const cleaned = stripThinkingTags(completion.content);
+    if (!cleaned.trim()) {
+      throw new Error('模型未返回修复结果（空响应）。');
+    }
+
+    let parsed: Record<string, string>;
+    try {
+      parsed = parseJsonObjectResponse(cleaned);
+    } catch {
+      throw new Error(`模型未返回合法的 JSON 修复结果：${cleaned.slice(0, 160)}`);
+    }
+
+    const value = isSingle
+      ? parsed.fixedTex ?? parsed.tex ?? parsed.formula ?? parsed.fixed ?? ''
+      : parsed.fixedSnippet ?? parsed.fixed ?? parsed.snippet ?? parsed.fixedTex ?? '';
+    const fixed = value.trim();
+    if (!fixed) {
+      throw new Error('模型返回的修复公式为空。');
+    }
+    return { fixed };
+  }
+
+  private async requestChatCompletion(
+    messages: Array<{ role: 'system' | 'user'; content: string }>,
+    options: {
+      signal?: AbortSignal;
+      onStreamStatus?: (message: string) => void;
+      statusLabel?: string;
+      blockCount?: number;
+      jsonMode?: boolean;
+      temperatureOverride?: number;
+    } = {}
+  ): Promise<CompletionResult> {
+    const {
+      signal,
+      onStreamStatus,
+      statusLabel,
+      blockCount = 1,
+      jsonMode = true,
+      temperatureOverride,
+    } = options;
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -652,10 +894,7 @@ export class OpenAITranslator {
     }
 
     const endpoint = resolveChatCompletionsUrl(this.baseUrl);
-    const messages = [
-      { role: 'system', content: this.buildSystemPrompt() },
-      { role: 'user', content: userParts.join('\n') },
-    ];
+    const effectiveTemp = temperatureOverride ?? this.temperature;
 
     let networkRetry = 0;
     let timeoutRetry = 0;
@@ -681,9 +920,9 @@ export class OpenAITranslator {
         messages,
       };
       if (this.supportsTemperature && !reasoning.omitTemperature) {
-        bodyObj.temperature = this.temperature;
+        bodyObj.temperature = effectiveTemp;
       }
-      if (this.supportsResponseFormat) {
+      if (jsonMode && this.supportsResponseFormat) {
         bodyObj.response_format = { type: 'json_object' };
       }
       Object.assign(bodyObj, reasoning.extraBody);
@@ -772,11 +1011,11 @@ export class OpenAITranslator {
           throw new Error('Operation aborted');
         }
 
-        if (res.status === 413) return { mapping: {}, limit: 'length' };
+        if (res.status === 413) return { content: '', limit: 'length' };
         if (res.status === 400 || res.status === 422) {
           const errText = await res.text().catch(() => '');
           if (/context[_ ](?:length|window)|too many tokens|(?:prompt|input|request).{0,24}too long|maximum.{0,18}tokens/i.test(errText)) {
-            return { mapping: {}, limit: 'length' };
+            return { content: '', limit: 'length' };
           }
           if (compatAdjustments < maxCompatAdjustments) {
             if (useStream && this.supportsStreaming && /\bstream\b/i.test(errText) && /unsupported|not supported|invalid|unknown|unrecognized|cannot|does not support/i.test(errText)) {
@@ -800,7 +1039,7 @@ export class OpenAITranslator {
               compatAdjustments++;
               continue;
             }
-            if (this.supportsResponseFormat && /response_format|json_object/i.test(errText)) {
+            if (jsonMode && this.supportsResponseFormat && /response_format|json_object/i.test(errText)) {
               this.supportsResponseFormat = false;
               compatAdjustments++;
               continue;
@@ -834,8 +1073,10 @@ export class OpenAITranslator {
             getTimeoutError: () => timeoutError,
             externalSignal: signal,
             attemptSignal: attemptController.signal,
-            onStreamStatus,
-            blockCount: batch.length,
+            onStreamStatus: statusLabel
+              ? (msg) => onStreamStatus?.(msg.replace(`本批 ${blockCount} 块`, statusLabel))
+              : onStreamStatus,
+            blockCount,
           });
           content = streamed.content;
           finishReason = streamed.finishReason;
@@ -853,32 +1094,22 @@ export class OpenAITranslator {
           finishReason = choice?.finish_reason ?? undefined;
         }
 
-        const cleanedContent = stripThinkingTags(content);
         if (finishReason === 'length' || finishReason === 'max_tokens') {
-          return { mapping: completedPairs(cleanedContent), limit: 'length' };
+          return { content, finishReason, limit: 'length' };
         }
-        if (!cleanedContent.trim()) {
-          throw new Error('LLM returned empty content.');
-        }
-        try {
-          return { mapping: parseJsonObjectResponse(cleanedContent) };
-        } catch {
-          return { mapping: completedPairs(cleanedContent), limit: 'format' };
-        }
+        return { content, finishReason };
       } catch (err) {
         if (signal?.aborted) {
           throw new Error('Operation aborted');
         }
         if (err instanceof TranslationTimeoutError) {
-          // If we already received partial text during streaming, salvage immediately and split!
           if (err.partialContent.trim()) {
             return {
-              mapping: completedPairs(err.partialContent),
+              content: err.partialContent,
               limit: 'timeout',
               timeoutError: err,
             };
           }
-          // Empty / first-byte timeout: backoff-retry once before splitting batch
           if (timeoutRetry < 1) {
             clearTimers();
             timeoutRetry++;
@@ -887,7 +1118,7 @@ export class OpenAITranslator {
             continue;
           }
           return {
-            mapping: {},
+            content: '',
             limit: 'timeout',
             timeoutError: err,
           };
@@ -897,6 +1128,55 @@ export class OpenAITranslator {
         clearTimers();
         signal?.removeEventListener('abort', onExternalAbort);
       }
+    }
+  }
+
+  private async callLLM(
+    batch: SourceBlock[],
+    context: string[],
+    signal?: AbortSignal,
+    onStreamStatus?: (message: string) => void
+  ): Promise<BatchResponse> {
+    const payloadObj = Object.fromEntries(batch.map((b) => [b.id, b.src]));
+    const userParts: string[] = [];
+    if (context.length) userParts.push('【文献信息与前文参考（只读）】', ...context, '');
+    userParts.push('【待翻译块（请返回相同键名的 JSON 对象）】', JSON.stringify(payloadObj));
+
+    const completion = await this.requestChatCompletion(
+      [
+        { role: 'system', content: this.buildSystemPrompt() },
+        { role: 'user', content: userParts.join('\n') },
+      ],
+      {
+        signal,
+        onStreamStatus,
+        blockCount: batch.length,
+        jsonMode: true,
+      }
+    );
+
+    if (completion.limit === 'timeout') {
+      return {
+        mapping: completion.content.trim() ? completedPairs(stripThinkingTags(completion.content)) : {},
+        limit: 'timeout',
+        timeoutError: completion.timeoutError,
+      };
+    }
+    if (completion.limit === 'length') {
+      return {
+        mapping: completion.content ? completedPairs(stripThinkingTags(completion.content)) : {},
+        limit: 'length',
+      };
+    }
+
+    const cleanedContent = stripThinkingTags(completion.content);
+    if (!cleanedContent.trim()) {
+      throw new Error('LLM returned empty content.');
+    }
+    try {
+      return { mapping: parseJsonObjectResponse(cleanedContent) };
+    } catch {
+      return { mapping: completedPairs(cleanedContent), limit: 'format' };
     }
   }
 }

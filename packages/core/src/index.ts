@@ -1,5 +1,6 @@
 export * from './types.js';
 export * from './format/markdownCodec.js';
+export * from './format/mathPatch.js';
 export * from './align/matcher.js';
 export * from './align/tocMatcher.js';
 export * from './parsers/mineruParser.js';
@@ -7,6 +8,7 @@ export * from './parsers/pdfjsBlocks.js';
 export * from './translator/agentPrompt.js';
 export * from './translator/coverPage.js';
 export * from './translator/documentRestructure.js';
+export * from './translator/paperContent.js';
 export * from './translator/providers.js';
 export * from './translator/reasoning.js';
 export * from './translator/openaiTranslator.js';

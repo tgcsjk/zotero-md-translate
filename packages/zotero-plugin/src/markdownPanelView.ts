@@ -2,6 +2,7 @@ import katex from 'katex';
 import MarkdownIt from 'markdown-it';
 import {
   buildHeadingCandidates,
+  looksLikeBrokenLatexSnippet,
   matchTocEntriesToHeadings,
   type PdfJumpTarget,
   type TranslatedBlock,
@@ -40,6 +41,29 @@ export interface AgentPromptReadyInfo {
   skippedCoverSummary?: string;
 }
 
+export interface FormulaRepairItem {
+  mathIndex: number;
+  kind: 'inline' | 'block';
+  tex: string;
+  errorMessage: string;
+}
+
+export interface FormulaRepairTarget {
+  blockId: string;
+  mode: 'single-math' | 'raw-snippet';
+  items?: FormulaRepairItem[];
+  rawSnippet?: string;
+  hintBefore?: string;
+  hintAfter?: string;
+}
+
+export interface NoticeOptions {
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+  tone?: 'info' | 'warn' | 'error';
+}
+
 export interface PanelViewCallbacks {
   onRetranslate(refreshParse?: boolean): void;
   onStartTranslate(): void;
@@ -53,6 +77,11 @@ export interface PanelViewCallbacks {
   onToggleFollow(enabled: boolean): void;
   onJumpToBlock(target: PdfJumpTarget): void;
   getCopyMode?: () => CopyMode;
+  onRetranslateBlocks?: (blockIds: string[]) => void;
+  onRepairFormula?: (target: FormulaRepairTarget) => void;
+  onUndoBlockChange?: (blockId: string) => void;
+  canUndoBlock?: (blockId: string) => boolean;
+  isBlockBusy?: (blockId: string) => boolean;
 }
 
 const TOC_HEADING_FALLBACK_RE = /^(?:#{1,6}\s+)?(?:table\s+of\s+contents|contents|目\s*录|目\s*錄)\s*[:：.]?$/i;
@@ -149,21 +178,90 @@ function escapeHtmlAttr(value: string): string {
     .replace(/\n/g, '&#10;');
 }
 
+export function validateKatexFormula(
+  tex: string,
+  displayMode: boolean
+): { ok: boolean; error?: string } {
+  try {
+    katex.renderToString(tex, {
+      displayMode,
+      throwOnError: true,
+      strict: false,
+      trust: false,
+    });
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: msg };
+  }
+}
+
+interface MathRenderOutput {
+  html: string;
+  hasError: boolean;
+  errorMessage: string;
+}
+
+function nextMathSeqFromEnv(env: unknown): number {
+  if (env && typeof env === 'object') {
+    const box = env as { zmtMathSeq?: number };
+    if (typeof box.zmtMathSeq === 'number') {
+      return box.zmtMathSeq++;
+    }
+    box.zmtMathSeq = 1;
+    return 0;
+  }
+  return 0;
+}
+
 function installKatexPlugin(md: MarkdownIt): void {
-  const renderMath = (tex: string, displayMode: boolean): string => {
+  const renderMath = (tex: string, displayMode: boolean): MathRenderOutput => {
     try {
-      return katex.renderToString(tex, {
+      const html = katex.renderToString(tex, {
         displayMode,
-        throwOnError: false,
+        throwOnError: true,
         strict: false,
         trust: false,
       });
-    } catch {
-      const escaped = md.utils.escapeHtml(tex);
-      return displayMode
-        ? `<div class="zmt-math-error">${escaped}</div>`
-        : `<span class="zmt-math-error">${escaped}</span>`;
+      return { html, hasError: false, errorMessage: '' };
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      try {
+        const html = katex.renderToString(tex, {
+          displayMode,
+          throwOnError: false,
+          errorColor: '#cc0000',
+          strict: false,
+          trust: false,
+        });
+        return { html, hasError: true, errorMessage };
+      } catch {
+        const escaped = md.utils.escapeHtml(tex);
+        const html = displayMode
+          ? `<div class="zmt-math-error">${escaped}</div>`
+          : `<span class="zmt-math-error">${escaped}</span>`;
+        return { html, hasError: true, errorMessage };
+      }
     }
+  };
+
+  const renderMathWrapper = (
+    tag: 'div' | 'span',
+    kind: 'block' | 'inline',
+    tex: string,
+    mathIndex: number,
+    rendered: MathRenderOutput
+  ): string => {
+    const baseCls = kind === 'block' ? 'zmt-math-block' : 'zmt-math-inline';
+    const errCls = rendered.hasError ? ' zmt-math-has-error' : '';
+    const errAttrs = rendered.hasError
+      ? ` data-zmt-math-error="${escapeHtmlAttr(rendered.errorMessage)}" title="${escapeHtmlAttr(
+          `公式渲染报错（右键可 AI 修复）：${rendered.errorMessage}`
+        )}"`
+      : '';
+    return `<${tag} class="${baseCls}${errCls}" data-zmt-math="${kind}" data-zmt-math-index="${mathIndex}" data-zmt-tex="${escapeHtmlAttr(
+      tex
+    )}"${errAttrs}>${rendered.html}</${tag}>`;
   };
 
   md.block.ruler.after('blockquote', 'zmt_math_block', (state, startLine, endLine, silent) => {
@@ -210,9 +308,10 @@ function installKatexPlugin(md: MarkdownIt): void {
     return true;
   });
 
-  md.renderer.rules.zmt_math_block = (tokens, idx) => {
+  md.renderer.rules.zmt_math_block = (tokens, idx, _options, env) => {
     const tex = tokens[idx].content;
-    return `<div class="zmt-math-block" data-zmt-math="block" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, true)}</div>\n`;
+    const mathIndex = nextMathSeqFromEnv(env);
+    return `${renderMathWrapper('div', 'block', tex, mathIndex, renderMath(tex, true))}\n`;
   };
 
   md.inline.ruler.after('escape', 'zmt_math_inline', (state, silent) => {
@@ -255,13 +354,15 @@ function installKatexPlugin(md: MarkdownIt): void {
     return false;
   });
 
-  md.renderer.rules.zmt_math_inline = (tokens, idx) => {
+  md.renderer.rules.zmt_math_inline = (tokens, idx, _options, env) => {
     const tex = tokens[idx].content;
-    return `<span class="zmt-math-inline" data-zmt-math="inline" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, false)}</span>`;
+    const mathIndex = nextMathSeqFromEnv(env);
+    return renderMathWrapper('span', 'inline', tex, mathIndex, renderMath(tex, false));
   };
-  md.renderer.rules.zmt_math_inline_display = (tokens, idx) => {
+  md.renderer.rules.zmt_math_inline_display = (tokens, idx, _options, env) => {
     const tex = tokens[idx].content;
-    return `<div class="zmt-math-block" data-zmt-math="block" data-zmt-tex="${escapeHtmlAttr(tex)}">${renderMath(tex, true)}</div>`;
+    const mathIndex = nextMathSeqFromEnv(env);
+    return renderMathWrapper('div', 'block', tex, mathIndex, renderMath(tex, true));
   };
 }
 
@@ -299,7 +400,7 @@ installKatexPlugin(sharedMd);
 installSafeSupSubPlugin(sharedMd);
 
 export function renderMarkdownToHtml(markdown: string): string {
-  return sharedMd.render(markdown);
+  return sharedMd.render(markdown, { zmtMathSeq: 0 });
 }
 
 /** Zotero's main document is XHTML. Parse generated HTML in an inert HTML
@@ -311,7 +412,7 @@ export class MarkdownBlockRenderer {
     try {
       const doc = article.ownerDocument;
       this.template ??= doc.implementation.createHTMLDocument('').createElement('template');
-      this.template.innerHTML = sharedMd.render(markdown);
+      this.template.innerHTML = sharedMd.render(markdown, { zmtMathSeq: 0 });
       article.replaceChildren(doc.importNode(this.template.content, true));
       return true;
     } catch {
@@ -384,11 +485,25 @@ export class MarkdownPanelView {
   private readonly tocListEl: HTMLElement;
   private readonly contentEl: HTMLElement;
   private readonly contextMenuEl: HTMLElement;
+  private readonly copyPlainBtn: HTMLButtonElement;
+  private readonly copyMdBtn: HTMLButtonElement;
+  private readonly contextDividerEl: HTMLElement;
+  private readonly repairFormulaBtn: HTMLButtonElement;
+  private readonly repairFormulaDescEl: HTMLElement;
+  private readonly retranslateBlockBtn: HTMLButtonElement;
+  private readonly retranslateBlockTitleEl: HTMLElement;
+  private readonly retranslateBlockDescEl: HTMLElement;
+  private readonly undoBlockBtn: HTMLButtonElement;
   private readonly blockRenderer = new MarkdownBlockRenderer();
   private readonly blockSources = new Map<string, string>();
+  private readonly blockBusyState = new Map<string, { label: string; onCancel?: () => void }>();
   private readonly cleanupContextListeners: Array<() => void> = [];
 
+  private currentBlocks: TranslatedBlock[] = [];
   private pendingCopyRange: Range | null = null;
+  private pendingRetranslateIds: string[] = [];
+  private pendingFormulaTarget: FormulaRepairTarget | null = null;
+  private pendingUndoBlockId: string | null = null;
   private lastShortcutCopyAt = 0;
   private noticeTimer: unknown = null;
   private activeStage: StepStage = 'prepare';
@@ -561,22 +676,70 @@ export class MarkdownPanelView {
     body.append(this.tocEl, this.contentEl);
     this.rootEl.appendChild(body);
 
-    // Custom context menu for dual-format copy (plain text & Markdown/LaTeX)
+    // Custom context menu (dual-format copy + AI formula repair + partial retranslate + undo)
     this.contextMenuEl = this.el('div', 'zmt-context-menu');
     this.contextMenuEl.setAttribute('role', 'menu');
     this.contextMenuEl.hidden = true;
 
-    const copyPlainBtn = this.createMenuButton(
+    this.copyPlainBtn = this.createMenuButton(
       '复制文字格式',
       '干净纯文本，适合文档与聊天框',
       () => this.copySelection('plain')
     );
-    const copyMdBtn = this.createMenuButton(
+    this.copyMdBtn = this.createMenuButton(
       '复制 MD 格式',
       '保留 Markdown 语法与 LaTeX 公式',
       () => this.copySelection('markdown')
     );
-    this.contextMenuEl.append(copyPlainBtn, copyMdBtn);
+    this.contextDividerEl = this.el('div', 'zmt-context-divider');
+    this.contextDividerEl.hidden = true;
+
+    const repairParts = this.createMenuButtonWithRefs(
+      'AI 修复公式',
+      '修正红色报错公式并写回 .md',
+      () => {
+        const target = this.pendingFormulaTarget;
+        this.hideContextMenu();
+        if (target) this.callbacks.onRepairFormula?.(target);
+      }
+    );
+    this.repairFormulaBtn = repairParts.button;
+    this.repairFormulaDescEl = repairParts.descEl;
+    this.repairFormulaBtn.hidden = true;
+
+    const retranslateParts = this.createMenuButtonWithRefs(
+      '重新翻译该段',
+      '结合原文与前后文重译并写回 .md',
+      () => {
+        const ids = this.pendingRetranslateIds.slice();
+        this.hideContextMenu();
+        if (ids.length > 0) this.callbacks.onRetranslateBlocks?.(ids);
+      }
+    );
+    this.retranslateBlockBtn = retranslateParts.button;
+    this.retranslateBlockTitleEl = retranslateParts.titleEl;
+    this.retranslateBlockDescEl = retranslateParts.descEl;
+    this.retranslateBlockBtn.hidden = true;
+
+    this.undoBlockBtn = this.createMenuButton(
+      '撤销上次修改',
+      '恢复该段修改前的本地内容',
+      () => {
+        const id = this.pendingUndoBlockId;
+        this.hideContextMenu();
+        if (id) this.callbacks.onUndoBlockChange?.(id);
+      }
+    );
+    this.undoBlockBtn.hidden = true;
+
+    this.contextMenuEl.append(
+      this.copyPlainBtn,
+      this.copyMdBtn,
+      this.contextDividerEl,
+      this.repairFormulaBtn,
+      this.retranslateBlockBtn,
+      this.undoBlockBtn
+    );
     this.rootEl.appendChild(this.contextMenuEl);
 
     this.attachContextMenuHandlers();
@@ -649,41 +812,324 @@ export class MarkdownPanelView {
     return b;
   }
 
-  private createMenuButton(title: string, desc: string, onClick: () => void): HTMLButtonElement {
+  private createMenuButtonWithRefs(
+    title: string,
+    desc: string,
+    onClick: () => void
+  ): { button: HTMLButtonElement; titleEl: HTMLElement; descEl: HTMLElement } {
     const b = this.ownerDoc.createElementNS(HTML_NS, 'button') as HTMLButtonElement;
     b.type = 'button';
     b.className = 'zmt-context-item';
     b.setAttribute('role', 'menuitem');
-    b.appendChild(this.el('span', 'zmt-context-title', title));
-    b.appendChild(this.el('span', 'zmt-context-desc', desc));
+    const titleEl = this.el('span', 'zmt-context-title', title);
+    const descEl = this.el('span', 'zmt-context-desc', desc);
+    b.appendChild(titleEl);
+    b.appendChild(descEl);
     // Keep text selection alive when pressing down on the menu item
     b.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
     });
     b.addEventListener('click', (e) => {
+      if (b.disabled) return;
       e.preventDefault();
       e.stopPropagation();
       onClick();
     });
-    return b;
+    return { button: b, titleEl, descEl };
+  }
+
+  private createMenuButton(title: string, desc: string, onClick: () => void): HTMLButtonElement {
+    return this.createMenuButtonWithRefs(title, desc, onClick).button;
   }
 
   private hideContextMenu(): void {
     this.contextMenuEl.hidden = true;
     this.pendingCopyRange = null;
+    this.pendingRetranslateIds = [];
+    this.pendingFormulaTarget = null;
+    this.pendingUndoBlockId = null;
+  }
+
+  private findErrorMathWrapper(event: MouseEvent): { wrapper: HTMLElement; article: HTMLElement } | null {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const startNode = (path[0] ?? event.target) as Node | null;
+    let cur: Node | null = startNode;
+    let errorWrapper: HTMLElement | null = null;
+    let article: HTMLElement | null = null;
+
+    while (cur && cur !== this.contentEl) {
+      if (cur.nodeType === 1) {
+        const el = cur as HTMLElement;
+        if (!errorWrapper) {
+          if (el.classList?.contains('zmt-math-has-error')) {
+            errorWrapper = el;
+          } else if (
+            el.classList?.contains('katex-error') ||
+            el.classList?.contains('zmt-math-error')
+          ) {
+            const parentMath = el.closest?.('[data-zmt-math]') as HTMLElement | null;
+            errorWrapper = parentMath ?? el;
+          }
+        }
+        if (el.classList?.contains('zmt-block') && el.dataset?.blockId) {
+          article = el;
+          break;
+        }
+      }
+      cur = cur.parentNode;
+    }
+
+    if (errorWrapper && article && !article.classList.contains('zmt-block-pending')) {
+      return { wrapper: errorWrapper, article };
+    }
+    return null;
+  }
+
+  private extractErrorItemFromWrapper(wrapper: HTMLElement): FormulaRepairItem | null {
+    const mathAttr = wrapper.getAttribute('data-zmt-math');
+    const kind: 'inline' | 'block' = mathAttr === 'block' ? 'block' : 'inline';
+    const rawIdx = Number(wrapper.getAttribute('data-zmt-math-index'));
+    const mathIndex = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : 0;
+    const tex = wrapper.getAttribute('data-zmt-tex') ?? wrapper.textContent ?? '';
+    const errorMessage =
+      wrapper.getAttribute('data-zmt-math-error') ??
+      wrapper.getAttribute('title') ??
+      'KaTeX 渲染语法错误';
+    if (!tex.trim()) return null;
+    return { mathIndex, kind, tex, errorMessage };
+  }
+
+  private collectRawSnippetCandidate(range: Range, article: HTMLElement): {
+    rawSnippet: string;
+    hintBefore?: string;
+    hintAfter?: string;
+  } | null {
+    // Only consider text outside valid rendered KaTeX formulas so selecting a healthy formula never triggers repair.
+    const rawText = range.toString().trim();
+    if (!rawText || !looksLikeBrokenLatexSnippet(rawText)) return null;
+
+    const startContainerEl =
+      range.startContainer.nodeType === 1
+        ? (range.startContainer as HTMLElement)
+        : range.startContainer.parentElement;
+    const endContainerEl =
+      range.endContainer.nodeType === 1
+        ? (range.endContainer as HTMLElement)
+        : range.endContainer.parentElement;
+    const startMath = startContainerEl?.closest?.('[data-zmt-math]') as HTMLElement | null;
+    const endMath = endContainerEl?.closest?.('[data-zmt-math]') as HTMLElement | null;
+    if (
+      (startMath && !startMath.classList.contains('zmt-math-has-error')) ||
+      (endMath && !endMath.classList.contains('zmt-math-has-error'))
+    ) {
+      return null;
+    }
+
+    const blockId = article.dataset?.blockId ?? '';
+    const sourceMd = this.blockSources.get(blockId) ?? '';
+    if (!sourceMd) return null;
+
+    // Check if the selection matches sourceMd literally or via raw snippet text
+    const trimmed = rawText.replace(/\r\n/g, '\n');
+    let hintBefore: string | undefined;
+    let hintAfter: string | undefined;
+    try {
+      const preRange = this.ownerDoc.createRange();
+      preRange.selectNodeContents(article);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      hintBefore = preRange.toString().slice(-32);
+      const postRange = this.ownerDoc.createRange();
+      postRange.selectNodeContents(article);
+      postRange.setStart(range.endContainer, range.endOffset);
+      hintAfter = postRange.toString().replace(/P\.\d+$/, '').slice(0, 32);
+    } catch {
+      // optional hints
+    }
+
+    if (sourceMd.includes(trimmed)) {
+      return { rawSnippet: trimmed, hintBefore, hintAfter };
+    }
+    const { markdown } = extractSelectionFormats(range, this.contentEl, this.blockSources);
+    const mdCandidate = markdown.trim();
+    if (mdCandidate && looksLikeBrokenLatexSnippet(mdCandidate) && sourceMd.includes(mdCandidate)) {
+      return { rawSnippet: mdCandidate, hintBefore, hintAfter };
+    }
+    return null;
   }
 
   private attachContextMenuHandlers(): void {
     const onContextMenu = (e: MouseEvent) => {
       const range = getSelectionRangeInContent(this.shadow, this.ownerDoc, this.contentEl);
-      if (!range) {
+      const directError = this.findErrorMathWrapper(e);
+
+      if (!range && !directError) {
         this.hideContextMenu();
         return;
       }
+
+      const showCopyGroup = Boolean(range);
+      this.copyPlainBtn.hidden = !showCopyGroup;
+      this.copyMdBtn.hidden = !showCopyGroup;
+      this.pendingCopyRange = range ? range.cloneRange() : null;
+
+      // Determine intersecting blocks when a selection exists
+      const selectedArticles: HTMLElement[] = [];
+      if (range) {
+        const allArticles = Array.from(this.contentEl.querySelectorAll('.zmt-block')) as HTMLElement[];
+        for (const art of allArticles) {
+          if (art.classList?.contains('zmt-block-pending')) continue;
+          try {
+            if (range.intersectsNode(art)) selectedArticles.push(art);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (directError) {
+        selectedArticles.push(directError.article);
+      }
+
+      // --- AI Formula Repair item ---
+      let formulaTarget: FormulaRepairTarget | null = null;
+      let formulaDesc = '修正红色报错公式并写回 .md';
+
+      if (this.callbacks.onRepairFormula) {
+        if (directError) {
+          const item = this.extractErrorItemFromWrapper(directError.wrapper);
+          const blockId = directError.article.dataset?.blockId ?? '';
+          if (item && blockId) {
+            formulaTarget = { blockId, mode: 'single-math', items: [item] };
+            formulaDesc = '修正红色报错公式并写回 .md';
+          }
+        }
+        if (!formulaTarget && range && selectedArticles.length > 0) {
+          // Check intersecting red error formulas
+          for (const art of selectedArticles) {
+            const blockId = art.dataset?.blockId ?? '';
+            if (!blockId) continue;
+            const errNodes = Array.from(art.querySelectorAll('.zmt-math-has-error')) as HTMLElement[];
+            const hitItems: FormulaRepairItem[] = [];
+            for (const en of errNodes) {
+              try {
+                if (range.intersectsNode(en)) {
+                  const item = this.extractErrorItemFromWrapper(en);
+                  if (item) hitItems.push(item);
+                }
+              } catch {
+                // ignore
+              }
+            }
+            if (hitItems.length > 0) {
+              formulaTarget = { blockId, mode: 'single-math', items: hitItems };
+              formulaDesc =
+                hitItems.length === 1
+                  ? '修正选中的红色报错公式并写回 .md'
+                  : `修正该段中选中的 ${hitItems.length} 处报错公式`;
+              break;
+            }
+          }
+        }
+        if (!formulaTarget && range && selectedArticles.length === 1) {
+          const art = selectedArticles[0];
+          const blockId = art.dataset?.blockId ?? '';
+          if (blockId) {
+            const rawCand = this.collectRawSnippetCandidate(range, art);
+            if (rawCand) {
+              formulaTarget = {
+                blockId,
+                mode: 'raw-snippet',
+                rawSnippet: rawCand.rawSnippet,
+                hintBefore: rawCand.hintBefore,
+                hintAfter: rawCand.hintAfter,
+              };
+              formulaDesc = '修复选中片段中的公式定界符或 LaTeX 语法';
+            }
+          }
+        }
+      }
+
+      if (formulaTarget) {
+        const busy = Boolean(
+          this.blockBusyState.has(formulaTarget.blockId) ||
+          this.callbacks.isBlockBusy?.(formulaTarget.blockId)
+        );
+        this.pendingFormulaTarget = busy ? null : formulaTarget;
+        this.repairFormulaBtn.hidden = false;
+        this.repairFormulaBtn.disabled = busy;
+        this.repairFormulaDescEl.textContent = busy ? '该段正在处理中，请稍候…' : formulaDesc;
+      } else {
+        this.pendingFormulaTarget = null;
+        this.repairFormulaBtn.hidden = true;
+      }
+
+      // --- Retranslate Block(s) item ---
+      const retranslatableIds = range
+        ? selectedArticles
+            .filter((art) => {
+              const t = art.dataset?.blockType ?? '';
+              return t !== 'equation' && t !== 'code';
+            })
+            .map((art) => art.dataset?.blockId ?? '')
+            .filter(Boolean)
+        : [];
+
+      if (this.callbacks.onRetranslateBlocks && retranslatableIds.length > 0) {
+        const tooMany = retranslatableIds.length > 8;
+        const anyBusy = retranslatableIds.some(
+          (id) => this.blockBusyState.has(id) || this.callbacks.isBlockBusy?.(id)
+        );
+        this.retranslateBlockBtn.hidden = false;
+        this.retranslateBlockTitleEl.textContent =
+          retranslatableIds.length === 1
+            ? '重新翻译该段'
+            : `重新翻译所选 ${retranslatableIds.length} 段`;
+        if (tooMany) {
+          this.retranslateBlockBtn.disabled = true;
+          this.retranslateBlockDescEl.textContent = '单次最多局部重译 8 段，整篇请使用工具栏重译';
+          this.pendingRetranslateIds = [];
+        } else if (anyBusy) {
+          this.retranslateBlockBtn.disabled = true;
+          this.retranslateBlockDescEl.textContent = '所选段落正在处理中，请稍候…';
+          this.pendingRetranslateIds = [];
+        } else {
+          this.retranslateBlockBtn.disabled = false;
+          this.retranslateBlockDescEl.textContent = '结合原文与前后文重译并写回 .md';
+          this.pendingRetranslateIds = retranslatableIds;
+        }
+      } else {
+        this.retranslateBlockBtn.hidden = true;
+        this.pendingRetranslateIds = [];
+      }
+
+      // --- Undo item (single block only) ---
+      const undoCandidateId =
+        selectedArticles.length === 1 ? selectedArticles[0].dataset?.blockId ?? '' : '';
+      const canUndo =
+        Boolean(undoCandidateId) &&
+        Boolean(this.callbacks.onUndoBlockChange) &&
+        Boolean(this.callbacks.canUndoBlock?.(undoCandidateId)) &&
+        !this.blockBusyState.has(undoCandidateId) &&
+        !this.callbacks.isBlockBusy?.(undoCandidateId);
+      if (canUndo) {
+        this.pendingUndoBlockId = undoCandidateId;
+        this.undoBlockBtn.hidden = false;
+      } else {
+        this.pendingUndoBlockId = null;
+        this.undoBlockBtn.hidden = true;
+      }
+
+      const showAiGroup =
+        !this.repairFormulaBtn.hidden ||
+        !this.retranslateBlockBtn.hidden ||
+        !this.undoBlockBtn.hidden;
+      if (!showCopyGroup && !showAiGroup) {
+        this.hideContextMenu();
+        return;
+      }
+      this.contextDividerEl.hidden = !(showCopyGroup && showAiGroup);
+
       e.preventDefault();
       e.stopPropagation();
-      this.pendingCopyRange = range.cloneRange();
 
       this.contextMenuEl.hidden = false;
       this.contextMenuEl.style.left = '0px';
@@ -692,8 +1138,8 @@ export class MarkdownPanelView {
       const win = this.ownerDoc.defaultView;
       const menuRect = this.contextMenuEl.getBoundingClientRect();
       const rootRect = this.rootEl.getBoundingClientRect();
-      const menuW = menuRect.width || 220;
-      const menuH = menuRect.height || 96;
+      const menuW = menuRect.width || 240;
+      const menuH = menuRect.height || 140;
       const viewW = win?.innerWidth || rootRect.right || 1200;
       const viewH = win?.innerHeight || rootRect.bottom || 800;
 
@@ -988,13 +1434,36 @@ export class MarkdownPanelView {
     this.logLinesEl.scrollTop = this.logLinesEl.scrollHeight;
   }
 
-  public showNotice(message: string): void {
-    this.noticeEl.textContent = message;
+  public showNotice(message: string, options?: NoticeOptions): void {
+    this.noticeEl.textContent = '';
+    this.noticeEl.classList.remove('is-warn', 'is-error');
+    if (options?.tone === 'warn') this.noticeEl.classList.add('is-warn');
+    else if (options?.tone === 'error') this.noticeEl.classList.add('is-error');
+
+    const textSpan = this.el('span', 'zmt-notice-text', message);
+    this.noticeEl.appendChild(textSpan);
+
+    if (options?.actionLabel && options.onAction) {
+      const actionBtn = this.btn(options.actionLabel, 'zmt-notice-action');
+      const onAction = options.onAction;
+      actionBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.noticeEl.hidden = true;
+        if (this.noticeTimer) {
+          safeClearTimeout(this.noticeTimer);
+          this.noticeTimer = null;
+        }
+        onAction();
+      });
+      this.noticeEl.appendChild(actionBtn);
+    }
+
     this.noticeEl.hidden = false;
     if (this.noticeTimer) safeClearTimeout(this.noticeTimer);
+    const ms = options?.durationMs ?? (options?.actionLabel ? 12000 : 5000);
     this.noticeTimer = safeSetTimeout(() => {
       this.noticeEl.hidden = true;
-    }, 5000);
+    }, ms);
   }
 
   public showDocument(doc: ZmtDocument, info?: { title?: string; filePath?: string }): void {
@@ -1196,6 +1665,7 @@ export class MarkdownPanelView {
 
     const prevScroll = this.contentEl.scrollTop;
     this.blockSources.clear();
+    this.currentBlocks = blocks.slice();
     const frag = this.ownerDoc.createDocumentFragment();
     const tocFrag = this.ownerDoc.createDocumentFragment();
     const tocIndices = detectTocBlockIndices(blocks);
@@ -1213,6 +1683,7 @@ export class MarkdownPanelView {
         `zmt-block zmt-block-${block.type}${isTocBlock ? ' zmt-block-toc' : ''}`
       );
       article.dataset.blockId = block.id;
+      article.dataset.blockType = block.type;
       article.dataset.page = String(block.page);
 
       const text = (block.translated || '').trim();
@@ -1233,26 +1704,19 @@ export class MarkdownPanelView {
         if (isTocBlock) tocArticles.push(article);
       }
 
-      const pagePill = this.btn(`P.${block.page + 1}`, 'zmt-page-pill', `定位到原 PDF 第 ${block.page + 1} 页对应段落`);
-      pagePill.addEventListener('click', (e) => {
-        e.stopPropagation();
-        article.classList.remove('zmt-block-jump-pulse');
-        void article.offsetWidth;
-        article.classList.add('zmt-block-jump-pulse');
-        this.callbacks.onJumpToBlock({
-          blockId: block.id,
-          page: block.page,
-          bbox: block.bbox,
-          src: block.src,
-        });
-      });
+      const pagePill = this.createPagePill(article, block);
       article.appendChild(pagePill);
+      const busyInfo = this.blockBusyState.get(block.id);
+      if (busyInfo) {
+        this.applyBusyChip(article, busyInfo.label, busyInfo.onCancel);
+      }
       frag.appendChild(article);
 
       if (block.type === 'heading' && text) {
         headingCount++;
         const cleanHeading = text.replace(/^#{1,6}\s+/, '').trim();
         const itemBtn = this.btn(cleanHeading, 'zmt-toc-item', cleanHeading);
+        itemBtn.dataset.tocBlockId = block.id;
         const indent = Math.max(0, (block.level ?? 2) - 1) * 10;
         itemBtn.style.paddingLeft = `${6 + indent}px`;
         itemBtn.addEventListener('click', () => {
@@ -1270,20 +1734,7 @@ export class MarkdownPanelView {
 
     // Wire in-document TOC entries to scroll/highlight right-side body headings (never PDF jump)
     if (tocArticles.length > 0 && lastTocIdx >= 0) {
-      const candidates = buildHeadingCandidates(blocks, lastTocIdx + 1);
-      if (candidates.length > 0) {
-        const allItems = tocArticles.flatMap((art) => this.collectTocListItems(art));
-        const targets = matchTocEntriesToHeadings(
-          allItems.map((it) => ({ text: it.text, depth: it.depth })),
-          candidates
-        );
-        const titleById = new Map(candidates.map((c) => [c.blockId, c.rawText]));
-        for (let i = 0; i < allItems.length; i++) {
-          const targetId = targets[i];
-          if (!targetId) continue;
-          this.wrapTocLiWithJumpLink(allItems[i].li, targetId, titleById.get(targetId) || allItems[i].text);
-        }
-      }
+      this.wireTocArticles(tocArticles, blocks, lastTocIdx);
     }
 
     this.contentEl.textContent = '';
@@ -1308,11 +1759,172 @@ export class MarkdownPanelView {
     if (q) this.applySearch(q);
   }
 
-  public highlightBlock(blockId: string): void {
+  private createPagePill(article: HTMLElement, block: TranslatedBlock): HTMLButtonElement {
+    const pagePill = this.btn(`P.${block.page + 1}`, 'zmt-page-pill', `定位到原 PDF 第 ${block.page + 1} 页对应段落`);
+    pagePill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      article.classList.remove('zmt-block-jump-pulse');
+      void article.offsetWidth;
+      article.classList.add('zmt-block-jump-pulse');
+      this.callbacks.onJumpToBlock({
+        blockId: block.id,
+        page: block.page,
+        bbox: block.bbox,
+        src: block.src,
+      });
+    });
+    return pagePill;
+  }
+
+  private wireTocArticles(tocArticles: Element[], blocks: TranslatedBlock[], lastTocIdx: number): void {
+    const candidates = buildHeadingCandidates(blocks, lastTocIdx + 1);
+    if (candidates.length === 0) return;
+    const allItems = tocArticles.flatMap((art) => this.collectTocListItems(art));
+    const targets = matchTocEntriesToHeadings(
+      allItems.map((it) => ({ text: it.text, depth: it.depth })),
+      candidates
+    );
+    const titleById = new Map(candidates.map((c) => [c.blockId, c.rawText]));
+    for (let i = 0; i < allItems.length; i++) {
+      const targetId = targets[i];
+      if (!targetId) continue;
+      this.wrapTocLiWithJumpLink(allItems[i].li, targetId, titleById.get(targetId) || allItems[i].text);
+    }
+  }
+
+  private findBlockArticle(blockId: string): HTMLElement | null {
     const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
       ? CSS.escape(blockId)
       : blockId.replace(/"/g, '\\"');
-    const target = this.contentEl.querySelector(`[data-block-id="${escaped}"]`) as HTMLElement | null;
+    return this.contentEl.querySelector(`[data-block-id="${escaped}"]`) as HTMLElement | null;
+  }
+
+  private applyBusyChip(article: HTMLElement, label: string, onCancel?: () => void): void {
+    article.classList.add('zmt-block-busy');
+    let chip = article.querySelector('.zmt-block-status') as HTMLElement | null;
+    if (!chip) {
+      chip = this.el('div', 'zmt-block-status');
+      article.appendChild(chip);
+    }
+    chip.textContent = '';
+    const dot = this.el('span', 'zmt-block-status-dot');
+    const txt = this.el('span', 'zmt-block-status-text', label);
+    chip.append(dot, txt);
+    if (onCancel) {
+      const cancel = this.btn('取消', 'zmt-block-status-cancel', '取消该段操作');
+      cancel.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onCancel();
+      });
+      chip.appendChild(cancel);
+    }
+  }
+
+  public setBlockBusy(blockId: string, label: string | null, onCancel?: () => void): void {
+    if (label) {
+      this.blockBusyState.set(blockId, { label, onCancel });
+    } else {
+      this.blockBusyState.delete(blockId);
+    }
+    const article = this.findBlockArticle(blockId);
+    if (!article) return;
+    if (label) {
+      this.applyBusyChip(article, label, onCancel);
+    } else {
+      article.classList.remove('zmt-block-busy');
+      article.querySelector('.zmt-block-status')?.remove();
+    }
+  }
+
+  public updateBlock(block: TranslatedBlock, options?: { flash?: boolean }): boolean {
+    const article = this.findBlockArticle(block.id);
+    if (!article) return false;
+
+    const prevScrollTop = this.contentEl.scrollTop;
+    const containerTop =
+      typeof this.contentEl.getBoundingClientRect === 'function'
+        ? this.contentEl.getBoundingClientRect().top
+        : 0;
+    const prevTopOffset =
+      typeof article.getBoundingClientRect === 'function'
+        ? article.getBoundingClientRect().top - containerTop
+        : 0;
+
+    const text = (block.translated || '').trim();
+    const mdSource =
+      block.type === 'heading' && block.level && !/^#{1,6}\s/.test(text)
+        ? `${'#'.repeat(Math.min(Math.max(block.level, 1), 6))} ${text}`
+        : text;
+    this.blockSources.set(block.id, mdSource);
+
+    const blockIdx = this.currentBlocks.findIndex((b) => b.id === block.id);
+    if (blockIdx >= 0) {
+      this.currentBlocks[blockIdx] = block;
+    }
+
+    article.dataset.blockType = block.type;
+    article.dataset.page = String(block.page);
+    article.classList.remove('zmt-block-plain', 'zmt-block-pending');
+    this.blockRenderer.render(article, mdSource);
+    article.appendChild(this.createPagePill(article, block));
+
+    const busyInfo = this.blockBusyState.get(block.id);
+    if (busyInfo) {
+      this.applyBusyChip(article, busyInfo.label, busyInfo.onCancel);
+    } else {
+      article.classList.remove('zmt-block-busy');
+    }
+
+    // Sync sidebar TOC item if heading text changed
+    if (block.type === 'heading' && text) {
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(block.id)
+        : block.id.replace(/"/g, '\\"');
+      const tocItem = this.tocListEl.querySelector(`[data-toc-block-id="${escaped}"]`) as HTMLElement | null;
+      if (tocItem) {
+        const cleanHeading = text.replace(/^#{1,6}\s+/, '').trim();
+        tocItem.textContent = cleanHeading;
+        tocItem.title = cleanHeading;
+      }
+    }
+
+    // Re-wire in-document TOC links if this block is a TOC block
+    const tocIndices = detectTocBlockIndices(this.currentBlocks);
+    if (blockIdx >= 0 && tocIndices.has(blockIdx)) {
+      const lastTocIdx = Math.max(...Array.from(tocIndices));
+      const tocArticles: Element[] = [];
+      for (const idx of tocIndices) {
+        const b = this.currentBlocks[idx];
+        const el = b ? this.findBlockArticle(b.id) : null;
+        if (el) tocArticles.push(el);
+      }
+      if (tocArticles.length > 0) {
+        this.wireTocArticles(tocArticles, this.currentBlocks, lastTocIdx);
+      }
+    }
+
+    // Compensate scroll position when edited block sits above the viewport edge
+    if (typeof article.getBoundingClientRect === 'function') {
+      const newTopOffset = article.getBoundingClientRect().top - containerTop;
+      if (prevTopOffset < 0 && Math.abs(newTopOffset - prevTopOffset) > 1) {
+        this.contentEl.scrollTop = Math.max(0, prevScrollTop + (newTopOffset - prevTopOffset));
+      } else {
+        this.contentEl.scrollTop = prevScrollTop;
+      }
+    } else {
+      this.contentEl.scrollTop = prevScrollTop;
+    }
+
+    if (options?.flash !== false) {
+      article.classList.remove('zmt-block-updated-flash');
+      void article.offsetWidth;
+      article.classList.add('zmt-block-updated-flash');
+    }
+    return true;
+  }
+
+  public highlightBlock(blockId: string): void {
+    const target = this.findBlockArticle(blockId);
     if (!target) return;
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     target.classList.remove('zmt-highlight-flash');
@@ -1350,6 +1962,8 @@ export class MarkdownPanelView {
     }
     this.cleanupContextListeners.length = 0;
     this.blockSources.clear();
+    this.blockBusyState.clear();
+    this.currentBlocks = [];
     this.hostEl.textContent = '';
   }
 }

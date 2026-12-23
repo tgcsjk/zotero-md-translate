@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { parseZmtMarkdown, serializeZmtMarkdown, type TranslatedBlock } from '../src/index.js';
+import {
+  parseZmtMarkdown,
+  replaceBlockInZmtMarkdown,
+  serializeZmtMarkdown,
+  type TranslatedBlock,
+} from '../src/index.js';
 
 describe('markdownCodec', () => {
   it('round-trips blocks and metadata cleanly', () => {
@@ -94,5 +99,47 @@ describe('markdownCodec', () => {
     expect(parsed.blocks[0].level).toBe(1);
     expect(parsed.blocks[2].type).toBe('equation');
     expect(parsed.blocks[3].translated).toBe('Paragraph two.');
+  });
+
+  it('replaces a single anchored block while keeping other blocks and metadata byte-for-byte intact', () => {
+    const original = serializeZmtMarkdown(
+      { sourceFile: 'paper.pdf', parser: 'mineru-cloud-v4' },
+      [
+        { id: 'b0', page: 0, type: 'heading', level: 2, bbox: [10, 20, 300, 50], src: 'Intro', translated: '引言' },
+        { id: 'b1', page: 0, type: 'text', bbox: [10, 60, 500, 120], src: 'First para.', translated: '第一段（手改）。' },
+        { id: 'b2', page: 0, type: 'text', bbox: [10, 130, 500, 200], src: 'Second para.', translated: '第二段错译。' },
+      ]
+    );
+    const metaStart = original.indexOf('<!-- zt-meta:v1');
+    const origMetaSuffix = original.slice(metaStart);
+
+    const patched = replaceBlockInZmtMarkdown(original, 'b2', {
+      id: 'b2',
+      type: 'text',
+      translated: '第二段新译。',
+    });
+    expect(patched).not.toBeNull();
+    expect(patched!.slice(patched!.indexOf('<!-- zt-meta:v1'))).toBe(origMetaSuffix);
+    expect(patched).toContain('<!-- zt:b1 -->\n第一段（手改）。');
+    expect(patched).toContain('<!-- zt:b2 -->\n第二段新译。');
+    expect(patched).not.toContain('第二段错译。');
+
+    // Heading preserves `#` level even if caller omits `#`
+    const patchedHeading = replaceBlockInZmtMarkdown(patched!, 'b0', {
+      id: 'b0',
+      type: 'heading',
+      level: 2,
+      translated: '绪论',
+    });
+    expect(patchedHeading).toContain('<!-- zt:b0 -->\n## 绪论');
+
+    // Missing anchor returns null
+    expect(
+      replaceBlockInZmtMarkdown(original, 'missing_id', {
+        id: 'missing_id',
+        type: 'text',
+        translated: '测试',
+      })
+    ).toBeNull();
   });
 });
