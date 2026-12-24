@@ -1,8 +1,9 @@
 import {
+  inspectMarkdown,
   parseAnchorSectionList,
   parseZmtMarkdown,
   serializeZmtMarkdown,
-  truncateSourceText,
+  sourceIndexFields,
 } from '../format/markdownCodec.js';
 import type {
   CoverPageDecision,
@@ -100,7 +101,7 @@ export function buildAgentSourcePackage(
       id: b.id,
       page: b.page,
       type: b.type,
-      src: truncateSourceText(b.src),
+      ...sourceIndexFields(b),
     };
     if (b.bbox) {
       mb.bbox = b.bbox.map((v) => Math.round(v)) as [number, number, number, number];
@@ -185,8 +186,6 @@ export function renderAgentPrompt(
   });
 }
 
-const HAS_META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n[\s\S]*?\r?\n?\s*-->\s*$/;
-
 export interface HydrateAgentResult {
   doc: ZmtDocument;
   markdown: string;
@@ -206,7 +205,7 @@ export function hydrateAgentMarkdown(
   rawMarkdown: string,
   meta: ZmtDocumentMeta | null | undefined
 ): HydrateAgentResult {
-  if (HAS_META_COMMENT_RE.test(rawMarkdown) || !meta || !Array.isArray(meta.blocks) || meta.blocks.length === 0) {
+  if (inspectMarkdown(rawMarkdown).hasMeta || !meta || !Array.isArray(meta.blocks) || meta.blocks.length === 0) {
     const doc = parseZmtMarkdown(rawMarkdown);
     return { doc, markdown: rawMarkdown, hydrated: false, matchedBlocks: doc.blocks.length };
   }
@@ -242,6 +241,7 @@ export function hydrateAgentMarkdown(
       ...(mb.level !== undefined ? { level: mb.level } : {}),
       ...(mb.role ? { role: mb.role } : {}),
       src: mb.src ?? '',
+      ...(Number.isSafeInteger(mb.sourceLength) ? { sourceLength: mb.sourceLength } : {}),
       translated: translated !== undefined ? translated : (mb.src ?? ''),
     });
   }

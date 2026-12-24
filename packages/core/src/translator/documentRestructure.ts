@@ -85,7 +85,7 @@ const PUBLISHER_FOOTER_RE =
   /^(?:published\s+by\s+the\s+american\s+physical\s+society|©\s*\d{4}.{0,160}|\d{4}-[\dX]{4}\/\d{4}\/\d+\([^)]+\)\/\S+|all\s+rights\s+reserved\.?|this\s+article\s+is\s+licensed\s+under|licensee\s+mdpi|open\s+access\s+article\s+distributed)/i;
 
 const DOI_CAPTURE_RE =
-  /(?:(?:digital\s+object\s+identifier|doi)\s*[:：]?\s*|https?:\/\/(?:dx\.)?doi\.org\/)(10\.\d{4,9}\/\s*[^\s,;)\]]+)/i;
+  /(?:(?:digital\s+object\s+identifier|doi)\s*[:：]?\s*|https?:\/\/(?:dx\.)?doi\.org\/)(10\.\d{4,9}\/\s*[^\s,;\]，。；：！？、）\u3400-\u9fff]+)/i;
 
 const PACS_LABEL_ONLY_RE =
   /^(?:pacs\s*(?:number(?:\(s\)|s)?|nos?\.?|codes?)?|physics\s+and\s+astronomy\s+classification\s+scheme(?:\s*\(pacs\))?)\s*[:：]?\s*$/i;
@@ -148,7 +148,7 @@ export function normalizeDoiText(raw: string): string | null {
   while (id.length > 0 && /[.,;:\]]$/.test(id)) {
     id = id.slice(0, -1);
   }
-  if (id.endsWith(')') && !id.includes('(')) {
+  while (id.endsWith(')') && (id.match(/\)/g)?.length ?? 0) > (id.match(/\(/g)?.length ?? 0)) {
     id = id.slice(0, -1);
   }
   // Remove trailing punctuation left behind
@@ -235,12 +235,12 @@ function isLikelyAuthorNoteLine(
 }
 
 function stripInlineSpan(line: string, pattern: RegExp): string {
-  const cleaned = line
-    .replace(pattern, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/^[\s,;.|•—–-]+|[\s,;|•—–-]+$/g, '')
-    .trim();
-  return cleaned === '.' ? '' : cleaned;
+  const match = pattern.exec(line);
+  if (!match) return line;
+  // Preserve punctuation and signs on either side (in particular negative values).
+  const left = line.slice(0, match.index).trimEnd();
+  const right = line.slice(match.index + match[0].length).trimStart();
+  return [left, right].filter(Boolean).join(' ');
 }
 
 function looksLikeCopyrightRemainder(text: string): boolean {
@@ -996,6 +996,8 @@ function shouldMergeParagraphs(prev: SourceBlock, next: SourceBlock): boolean {
 
   // Hard vetoes
   if (STRUCTURAL_NEXT_START_RE.test(b)) return false;
+  if (/^(?:(?:第[一二三四五六七八九十\d]+[章节]|[一二三四五六七八九十\d]+[、.．])\s*)?(?:引言|绪论|摘要|研究背景|(?:研究|实验|计算|数值)?方法|实验结果|结果与讨论|讨论|结果|结论|总结与展望|参考文献|致谢|附录)\s*[:：]?$/.test(b)) return false;
+  if (/^(?:\||<table\b)/i.test(b) || /^(?:\||<table\b)/i.test(a)) return false;
   if (endsWithTerminalSentence(a)) return false;
   if (/[:：]\s*$/.test(a) && /^[A-Z\u4e00-\u9fff•\-*]/.test(b)) return false;
 
@@ -1157,12 +1159,13 @@ export function restructureDocumentBlocks(
   const stage1: AnnotatedBlock[] = [];
   let pendingStrip = false;
   let sawBodyStart = false;
-  let skipNextIdx = -1;
+  let pacsRemainder: string | undefined;
 
   for (let i = 0; i < blocks.length; i++) {
-    if (i === skipNextIdx) continue;
-    const b = blocks[i];
-    const isRun = running.has(b) || b.role === 'running';
+    const b = pacsRemainder !== undefined ? { ...blocks[i], src: pacsRemainder } : blocks[i];
+    pacsRemainder = undefined;
+    if (!b.src.trim()) continue;
+    const isRun = running.has(blocks[i]) || b.role === 'running';
     const isRefArea = i >= refsStartIdx || b.role === 'reference';
     const text = b.src.trim();
 
@@ -1259,12 +1262,13 @@ export function restructureDocumentBlocks(
     }
 
     // Handle split 2-block PACS: ["PACS numbers:", "74.20.-z, 74.25.-q"]
-    if (PACS_LABEL_ONLY_RE.test(text) && i + 1 < blocks.length) {
+    if (!pacsItem && PACS_LABEL_ONLY_RE.test(text) && i + 1 < blocks.length) {
       const nextText = blocks[i + 1].src.trim();
-      const combined = normalizePacsText(`${text} ${nextText}`);
-      if (combined) {
-        if (!pacsItem) pacsItem = { value: combined, source: b };
-        skipNextIdx = i + 1;
+      const match = PACS_CAPTURE_RE.exec(text + ' ' + nextText);
+      const combined = match?.index === 0 ? normalizePacsText(match[0]) : null;
+      if (combined && match) {
+        pacsItem = { value: combined, source: b };
+        pacsRemainder = nextText.slice(match[0].length - text.length - 1).trimStart();
         pendingStrip = true;
         continue;
       }
@@ -1291,12 +1295,12 @@ export function restructureDocumentBlocks(
       let consumed = false;
 
       // 1a. Extract DOI (guard against prose referencing external datasets)
-      if (canExtractDoiPacs && DOI_CAPTURE_RE.test(line)) {
+      if (!doiItem && canExtractDoiPacs && DOI_CAPTURE_RE.test(line)) {
         const startsWithMeta = /^(?:doi|digital\s+object\s+identifier|https?:\/\/(?:dx\.)?doi\.org\/|©|10\.\d)/i.test(line);
-        if (startsWithMeta || !PROSE_DOI_VETO_RE.test(line)) {
+        if (startsWithMeta && !PROSE_DOI_VETO_RE.test(line) && DOI_CAPTURE_RE.exec(line)?.index === 0) {
           const doi = normalizeDoiText(line);
           if (doi) {
-            if (!doiItem) doiItem = { value: doi, source: b };
+            doiItem = { value: doi, source: b };
             peeledAny = true;
             line = stripInlineSpan(line, DOI_CAPTURE_RE);
             if (!line || looksLikeCopyrightRemainder(line)) {
@@ -1307,10 +1311,10 @@ export function restructureDocumentBlocks(
       }
 
       // 1b. Extract PACS numbers (may sit on the same line as DOI)
-      if (!consumed && canExtractDoiPacs && PACS_CAPTURE_RE.test(line)) {
+      if (!consumed && !pacsItem && canExtractDoiPacs && PACS_CAPTURE_RE.test(line)) {
         const pacs = normalizePacsText(line);
         if (pacs) {
-          if (!pacsItem) pacsItem = { value: pacs, source: b };
+          pacsItem = { value: pacs, source: b };
           peeledAny = true;
           line = stripInlineSpan(line, PACS_CAPTURE_RE);
           if (!line || looksLikeCopyrightRemainder(line)) {
@@ -1729,6 +1733,7 @@ export function restructureDocumentBlocks(
     }
 
     let merged = cur;
+    let lastFragment = cur;
     const deferredFloats: SourceBlock[] = [];
     let scan = idx + 1;
 
@@ -1757,10 +1762,11 @@ export function restructureDocumentBlocks(
 
       if (next.type !== 'text' || next.role) break;
 
-      const crossPage = next.page > merged.page;
+      if (skipped.some(b => b.type === 'table')) break;
+      const crossPage = next.page === lastFragment.page + 1;
       const samePageAllowed =
-        next.page === merged.page &&
-        (hadStrip || skipped.length > 0 || isTwoColumnWrap(merged, next));
+        next.page === lastFragment.page &&
+        (hadStrip || skipped.length > 0 || isTwoColumnWrap(lastFragment, next));
 
       if (!crossPage && !samePageAllowed) break;
       if (!shouldMergeParagraphs(merged, next)) break;
@@ -1770,6 +1776,7 @@ export function restructureDocumentBlocks(
         ...merged,
         src: mergeCrossPageText(merged.src, next.src),
       };
+      lastFragment = next;
       mergedParagraphs++;
       deferredFloats.push(...skipped);
       scan = probe + 1;

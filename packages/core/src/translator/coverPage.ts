@@ -186,6 +186,14 @@ function hasSubstantiveBodyVeto(page0Blocks: SourceBlock[], rule: CoverPageRule)
   for (const b of page0Blocks) {
     const text = b.src.trim();
     if (!text) continue;
+    if (rule.id === 'iopscience') {
+      // A short Letter may carry the citation strip on its actual first page.
+      // Look at individual lines too: some PDF extractors fold the strip into the body.
+      if (/(?:^|\n)\s*(?:introduction|methods?|results?(?: and discussion)?|conclusions?|引言|绪论|研究方法|实验结果|结果与讨论|结论)\s*(?:$|\n|[:：.—])/i.test(text)) return true;
+      if (/(?:^|[.!?\n]\s*|\s)we\s+(?:find|observe|report|show|demonstrate|investigate|present|study|measure|derive|propose)\b[^\n]*[.!?]/i.test(text)
+        || /(?:本文|我们|本研究|结果表明)[^\n]*[。！？]/.test(text)) return true;
+      if (!isBoilerplateBlock(text) && isLongAcademicProse(text, 100)) return true;
+    }
     if (b.type === 'equation') {
       equationCount++;
       continue;

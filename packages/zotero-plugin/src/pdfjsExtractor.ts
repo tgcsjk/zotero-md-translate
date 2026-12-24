@@ -74,7 +74,7 @@ async function readPages(reader: ZoteroReaderLike, { signal, onProgress }: Extra
     const [left, bottom] = box ?? [0, 0];
     const { width, height } = box
       ? { width: box[2] - left, height: box[3] - bottom }
-      : page.getViewport({ scale: 1 });
+        : page.getViewport({ scale: 1, rotation: 0 });
     const textContent = await raceWithAbort(page.getTextContent(), signal);
     const items: PdfJsTextItemLike[] = [];
 
@@ -100,7 +100,14 @@ async function readPages(reader: ZoteroReaderLike, { signal, onProgress }: Extra
       onProgress?.({ stage: 'parsing', message: 'PDF.js 已读取 ' + pageNum + '/' + total + ' 页', current: pageNum, total });
     }
   }
-  return groupPdfJsTextItemsToBlocks(pages);
+  const blocks = groupPdfJsTextItemsToBlocks(pages);
+  const found = new Set(blocks.map(b => b.page));
+  const empty = pages.filter(p => !found.has(p.pageIndex)).map(p => p.pageIndex + 1);
+  if (empty.length) {
+    const nums = empty.slice(0, 20).join('、') + (empty.length > 20 ? `等 ${empty.length}` : '');
+    onProgress?.({ stage: 'parsing', message: `PDF.js 第 ${nums} 页未提取到可用文本，可能为空白、图片或扫描页。未自动调用 OCR。` });
+  }
+  return blocks;
 }
 
 export async function extractBlocksFromReader(

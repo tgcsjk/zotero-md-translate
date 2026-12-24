@@ -105,14 +105,14 @@
 
       <html:label for="zmt-reasoning-effort">思考强度</html:label>
       <html:select id="zmt-reasoning-effort" data-zmt-key="reasoningEffort" style="padding: 4px 6px;">
-        <html:option value="minimal">最小（默认，关闭或最低思考，速度最快）</html:option>
+        <html:option value="minimal">最小（默认，按模型选择最低强度或关闭思考）</html:option>
         <html:option value="low">低（轻度思考）</html:option>
         <html:option value="medium">中（均衡思考）</html:option>
         <html:option value="high">高（深度思考）</html:option>
         <html:option value="auto">自动（不传思考参数，跟随模型默认）</html:option>
       </html:select>
       <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
-        会自动按厂商与模型协议发送对应参数；不支持思考参数的模型不会附加该字段，遇到代理报错时也会自动降级兼容。
+        思考参数按接口与模型选择。最小强度不保证关闭思考。日志显示实际发送的参数，服务端可能忽略部分字段。
       </html:div>
 
       <html:label for="zmt-llm-timeout">响应超时（秒）</html:label>
@@ -176,6 +176,7 @@
           <html:button type="button" id="zmt-reset-agent-prompt">恢复默认</html:button>
         </html:div>
         <html:div style="font-size: 12px; opacity: 0.82; line-height: 1.5;">
+          目标路径指向独立候选稿。自定义模板未提供完成标记时，请确认写完后在面板手动加载。<html:br/>
           支持占位符：<html:code>{{sourcePath}}</html:code>、<html:code>{{outputPath}}</html:code>、<html:code>{{metaPath}}</html:code>、<html:code>{{targetLang}}</html:code>、<html:code>{{title}}</html:code>、<html:code>{{journal}}</html:code>、<html:code>{{blockCount}}</html:code>、<html:code>{{skippedCoverNote}}</html:code>、<html:code>{{customPrompt}}</html:code>、<html:code>{{customPromptSection}}</html:code>。
         </html:div>
       </html:div>

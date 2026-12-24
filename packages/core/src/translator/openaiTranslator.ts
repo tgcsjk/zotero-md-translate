@@ -1,3 +1,4 @@
+import { redactDiagnostic } from '../diagnostics.js';
 import type {
   HttpFetch,
   LlmProviderId,
@@ -17,7 +18,9 @@ import {
 } from './reasoning.js';
 
 interface OpenAIChatResponse {
+  error?: unknown;
   choices?: Array<{
+    error?: unknown;
     finish_reason?: string | null;
     message?: {
       content?: string | null;
@@ -144,13 +147,24 @@ function parseJsonObjectResponse(content: string): Record<string, string> {
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
     if (start >= 0 && end > start) {
+      if (cleaned.slice(end + 1).includes('{') || /example|示例|样例/i.test(cleaned.slice(0, start))) {
+        throw new Error('Ambiguous JSON');
+      }
       parsed = JSON.parse(cleaned.slice(start, end + 1));
     } else {
-      throw new Error(`LLM response is not valid JSON: ${cleaned.slice(0, 200)}`);
+      throw new Error('LLM response is not valid JSON');
     }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('LLM response JSON must be an object mapping block IDs to strings.');
+  }
+  // JSON.parse silently takes the last value for duplicate keys.
+  const keys = new Set<string>();
+  for (const match of cleaned.matchAll(/("(?:\\.|[^"\\])*")(\s*:)?/g)) {
+    if (!match[2]) continue;
+    const key = JSON.parse(match[1]);
+    if (keys.has(key)) throw new Error('Duplicate translation ID');
+    keys.add(key);
   }
   const result: Record<string, string> = Object.create(null);
   for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
@@ -209,18 +223,34 @@ type BatchResponse = {
 // Never use the unfinished last value, or match ID-like text inside a translation.
 function completedPairs(content: string): Record<string, string> {
   const mapping: Record<string, string> = Object.create(null);
-  const text = stripThinkingTags(content).trim().replace(/^```(?:json)?\s*/i, '');
-  if (!text.startsWith('{')) return mapping;
+  const raw = stripThinkingTags(content).trim();
+  const head = /^[^{}[\]]*?\{/.exec(raw);
+  if (!head || /(?:example|示例|例如|样例)/i.test(head[0])) return mapping;
+  const text = raw.slice(head[0].length - 1);
   const pair = /\s*("(?:\\.|[^"\\])*")\s*:\s*("(?:\\.|[^"\\])*")\s*([,}]|$)/y;
   pair.lastIndex = 1;
   let match;
+  let lastStart = 1;
   while ((match = pair.exec(text))) {
+    lastStart = pair.lastIndex;
     try {
-      mapping[JSON.parse(match[1])] = JSON.parse(match[2]);
+      const key = JSON.parse(match[1]);
+      if (key in mapping) return Object.create(null);
+      mapping[key] = JSON.parse(match[2]);
     } catch {
       break;
     }
-    if (match[3] !== ',') break;
+    if (match[3] !== ',') {
+      if (text.slice(pair.lastIndex).includes('{')) return Object.create(null);
+      return mapping;
+    }
+  }
+  // A repeated key may itself be truncated. Never commit its first occurrence.
+  const last = text.slice(lastStart);
+  const incomplete = /^\s*("(?:\\.|[^"\\])*")\s*:/.exec(last);
+  if (incomplete) {
+    try { if (JSON.parse(incomplete[1]) in mapping) return Object.create(null); }
+    catch { return Object.create(null); }
   }
   return mapping;
 }
@@ -253,37 +283,109 @@ interface ParsedSseResult {
   finishReason?: string;
 }
 
-function parseSseText(rawSse: string): ParsedSseResult {
-  let content = '';
-  let finishReason: string | undefined;
-  const events = rawSse.replace(/\r\n/g, '\n').split('\n\n');
-  for (const ev of events) {
-    const dataLines: string[] = [];
-    for (const line of ev.split('\n')) {
-      if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
-    }
-    if (!dataLines.length) continue;
-    const payload = dataLines.join('\n').trim();
-    if (!payload || payload === '[DONE]') continue;
-    try {
-      const chunk = JSON.parse(payload) as OpenAIChatResponse;
-      const choice = chunk.choices?.[0];
-      if (!choice) continue;
-      if (typeof choice.delta?.content === 'string') {
-        content += choice.delta.content;
-      } else if (typeof choice.message?.content === 'string') {
-        content = choice.message.content;
-      }
-      if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
-        finishReason = choice.finish_reason;
-      }
-    } catch {
-      // Ignore malformed trailing fragments
-    }
+/** Abort adapters that do not settle on their own. Always observe late rejections. */
+function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return operation;
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(new Error('Operation aborted'));
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+  });
+}
+
+function checkedChoice(data: OpenAIChatResponse) {
+  const choice = data?.choices?.[0];
+  if (data?.error || choice?.error || /^(error|content_filter)$/i.test(choice?.finish_reason ?? '')) {
+    throw new Error('模型返回错误或内容被拦截，已停止接收本次输出。');
   }
-  return { content, finishReason };
+  return choice;
+}
+
+class SseDecoder {
+  private pending = '';
+  private lines: string[] = [];
+  content = '';
+  reasoningChars = 0;
+  finishReason?: string;
+  done = false;
+
+  private event(): void {
+    const lines = this.lines;
+    this.lines = [];
+    if (lines.some(l => /^event:\s*error\s*$/i.test(l))) throw new Error('模型返回流内错误。');
+    const data = lines.filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n').trim();
+    if (!data) return;
+    if (data === '[DONE]') { this.done = true; return; }
+    let frame: OpenAIChatResponse;
+    try { frame = JSON.parse(data); }
+    catch { throw new Error('模型流式数据格式错误，未使用残缺结果。'); }
+    const choice = checkedChoice(frame);
+    if (!choice) return;
+    const reasoning = choice.delta?.reasoning_content ?? choice.delta?.reasoning;
+    if (typeof reasoning === 'string') this.reasoningChars += reasoning.length;
+    if (typeof choice.delta?.content === 'string') this.content += choice.delta.content;
+    else if (typeof choice.message?.content === 'string') this.content = choice.message.content;
+    if (choice.finish_reason) this.finishReason = choice.finish_reason;
+  }
+
+  push(chunk: string, end = false): void {
+    // Split only complete lines. A CR at the end of a chunk belongs to the next LF.
+    const lines = (this.pending + chunk).split('\n');
+    this.pending = end ? '' : lines.pop()!;
+    for (const raw of lines) {
+      if (this.done) break;
+      const line = raw.replace(/\r$/, '');
+      if (!line) this.event();
+      else if (!line.startsWith(':')) this.lines.push(line);
+    }
+    if (end && this.lines.length && !this.done) this.event();
+  }
+
+  result(): ParsedSseResult {
+    return { content: this.content, finishReason: this.finishReason };
+  }
+}
+
+function parseSseText(rawSse: string): ParsedSseResult {
+  const parser = new SseDecoder();
+  parser.push(rawSse, true);
+  return parser.result();
+}
+
+function backoff(value: string | null, retry: number): number {
+  const raw = value?.trim() ?? '';
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const date = /GMT$/i.test(raw) ? Date.parse(raw) : NaN;
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 1000 * 2 ** retry;
+}
+
+// Only inspect a refusal tied to the actual parameter. Some error envelopes
+// include a copy of the request, or document text containing parameter names.
+function rejectsField(raw: string, field: string): boolean {
+  const named = new RegExp('\\b(?:' + field + ')\\b', 'i');
+  let message = raw;
+  const refusal = /unsupported|not supported|not allowed|unrecognized|unknown|unexpected|invalid|not permitted|does not support|extra inputs|only (?:the )?default|must be|cannot be set|not available/i;
+  try {
+    const data = JSON.parse(raw);
+    const err = data?.error ?? data?.detail?.[0] ?? data;
+    message = String(err?.message ?? err?.msg ?? (typeof err === 'string' ? err : ''));
+    const param = err?.param ?? err?.loc?.at?.(-1);
+    if (typeof param === 'string') return named.test(param) && refusal.test(message + ' ' + (err?.code ?? ''));
+  } catch { /* Plain-text compatibility response. */ }
+  return message.split(/[\n;,]/).some(part => {
+    if (/\b(?:invalid|unknown|unsupported)\s+(?:api\s*key|model|token|credentials|endpoint)\b/i.test(part)) return false;
+    return named.test(part) && refusal.test(part);
+  });
+}
+
+function httpFailure(status: number, endpoint: string, key: string): Error {
+  // Never forward the vendor's raw body (it may quote an entire paper).
+  const reason = status === 401 || status === 403 ? '请检查密钥及模型权限。'
+    : status === 429 ? '请求受限，请稍后重试。'
+    : status >= 500 ? '模型服务暂时不可用。'
+    : status === 404 ? '请检查接口地址和模型名称。' : '请检查接口、模型与参数配置。';
+  return new Error(redactDiagnostic(`LLM request failed (${status}) [POST ${endpoint}] ${reason}`, [key]));
 }
 
 export function resolveChatCompletionsUrl(rawBaseUrl: string): string {
@@ -323,6 +425,8 @@ export class OpenAITranslator {
   private supportsReasoningParam = true;
   private supportsMinimalReasoning = true;
   private supportsTemperature = true;
+  private readonly rejectedFields = new Set<string>();
+  private lastSettings = '';
 
   constructor(config: TranslatorConfig) {
     if (!config.baseUrl?.trim()) throw new Error('LLM baseUrl is required.');
@@ -372,6 +476,16 @@ export class OpenAITranslator {
     }
     const paper = paperContext(options?.paper, pending);
     const result = new Map<string, string>();
+    const failed = new Set<string>();
+    // A split request and a compatibility retry share the same per-ID budget.
+    const attempts = new Map<string, number>();
+    const reserve = (batch: SourceBlock[]) => {
+      for (const b of batch) {
+        const count = (attempts.get(b.id) ?? 0) + 1;
+        if (count > 12) throw new Error('单段请求次数过多，已停止自动重试。');
+        attempts.set(b.id, count);
+      }
+    };
     for (const block of preserved) result.set(block.id, block.src);
     const buildPartial = () => visible.map((b) => ({ ...b, translated: result.get(b.id) ?? '' }));
     const batches = batchesFor(pending, this.maxBatchChars, this.maxBatchBlocks);
@@ -382,7 +496,7 @@ export class OpenAITranslator {
         stage: 'translating',
         message,
         total,
-        current: result.size - preserved.size,
+        current: result.size - preserved.size - failed.size,
         ...(preview ? { partialBlocks: buildPartial() } : {}),
         ...(ephemeral ? { ephemeral: true } : {}),
       });
@@ -430,7 +544,8 @@ export class OpenAITranslator {
           missing,
           contextFor(missing[0]),
           signal,
-          (statusMsg) => report(statusMsg, false, true)
+          (statusMsg) => report(statusMsg, false, !statusMsg.includes('已发送')),
+          () => reserve(missing)
         );
         if (signal?.aborted) throw new Error('Operation aborted');
         const requested = missing.length;
@@ -478,7 +593,7 @@ export class OpenAITranslator {
         }
         if (attempt < 2) report('模型漏译 ' + missing.length + ' 块，正在单独补译…');
       }
-      for (const block of missing) result.set(block.id, block.src);
+      for (const block of missing) { failed.add(block.id); result.set(block.id, block.src); }
       report('补译后仍缺少 ' + missing.length + ' 块，已保留对应原文。');
     };
 
@@ -486,8 +601,13 @@ export class OpenAITranslator {
       const label = batches.length === 1 ? '全文' : '第 ' + (i + 1) + '/' + batches.length + ' 批';
       report('正在翻译' + label + '（' + batch.length + ' 块）…');
       await translate(batch);
-      report('已完成' + label + '（' + (result.size - preserved.size) + '/' + total + '）', true);
+      report('已处理' + label + '（已译 ' + (result.size - preserved.size - failed.size) + '/' + total + '）', true);
     }
+    const summary = { translated: result.size - preserved.size - failed.size, preserved: preserved.size, missingIds: [...failed] };
+    onProgress?.({
+      stage: 'translating', total, current: summary.translated, summary,
+      message: '已译 ' + summary.translated + ' 段，按规则保留 ' + summary.preserved + ' 段，待补译 ' + failed.size + ' 段。',
+    });
     return buildPartial();
   }
 
@@ -506,7 +626,7 @@ export class OpenAITranslator {
   }
 
   private async readSseStream(
-    body: { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel?(reason?: unknown): Promise<void> } },
+    body: { getReader(): import('../types.js').HttpByteStreamReader },
     state: {
       resetIdle: () => void;
       getTimeoutError: () => TranslationTimeoutError | null;
@@ -518,156 +638,39 @@ export class OpenAITranslator {
   ): Promise<ParsedSseResult> {
     const reader = body.getReader();
     const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    let content = '';
-    let reasoningChars = 0;
-    let finishReason: string | undefined;
+    const parser = new SseDecoder();
     let lastProgressAt = 0;
-
-    const emitStatus = (msg: string) => {
-      if (!state.onStreamStatus) return;
-      const now = Date.now();
-      if (now - lastProgressAt >= STREAM_PROGRESS_INTERVAL_MS) {
-        lastProgressAt = now;
-        state.onStreamStatus(msg);
-      }
-    };
-
-    const processEventBlock = (ev: string) => {
-      const dataLines: string[] = [];
-      let sawComment = false;
-      for (const line of ev.split('\n')) {
-        if (line.startsWith(':')) {
-          sawComment = true;
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart());
-        }
-      }
-      if (sawComment) {
-        state.resetIdle();
-      }
-      if (!dataLines.length) return;
-      const payload = dataLines.join('\n').trim();
-      if (!payload || payload === '[DONE]') return;
-      state.resetIdle();
-      try {
-        const chunk = JSON.parse(payload) as OpenAIChatResponse;
-        const choice = chunk.choices?.[0];
-        if (!choice) return;
-        const delta = choice.delta;
-        const reasoningDelta =
-          typeof delta?.reasoning_content === 'string'
-            ? delta.reasoning_content
-            : typeof delta?.reasoning === 'string'
-              ? delta.reasoning
-              : '';
-        if (reasoningDelta) {
-          reasoningChars += reasoningDelta.length;
-          emitStatus(`模型思考中（本批 ${state.blockCount} 块，已思考 ${reasoningChars} 字符）…`);
-        }
-        if (typeof delta?.content === 'string' && delta.content.length > 0) {
-          content += delta.content;
-          emitStatus(`正在接收译文（本批 ${state.blockCount} 块，已接收 ${content.length} 字符）…`);
-        } else if (typeof choice.message?.content === 'string' && choice.message.content.length > 0) {
-          content = choice.message.content;
-          emitStatus(`正在接收译文（本批 ${state.blockCount} 块，已接收 ${content.length} 字符）…`);
-        }
-        if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
-          finishReason = choice.finish_reason;
-        }
-      } catch {
-        // Ignore malformed/partial SSE data lines gracefully
-      }
-    };
-
-    const makePartialTimeoutError = (fallback: TranslationTimeoutError): TranslationTimeoutError => {
-      const kind = content.length > 0 || reasoningChars > 0 ? 'stream_idle' : fallback.kind;
-      return new TranslationTimeoutError(
-        fallback.kind === 'total_limit' ? 'total_limit' : kind,
-        fallback.timeoutSec,
-        content.length + reasoningChars,
-        content
-      );
-    };
-
     try {
-      while (true) {
-        if (state.externalSignal?.aborted) {
-          throw new Error('Operation aborted');
+      while (!parser.done) {
+        const { done, value } = await abortable(reader.read(), state.attemptSignal);
+        if (done) {
+          parser.push(decoder.decode(), true);
+          break;
         }
-        const pendingTimeout = state.getTimeoutError();
-        if (pendingTimeout) {
-          throw makePartialTimeoutError(pendingTimeout);
-        }
-
-        const { done, value } = await new Promise<{ done: boolean; value?: Uint8Array }>((resolve, reject) => {
-          let settled = false;
-          const finish = (fn: () => void) => {
-            if (settled) return;
-            settled = true;
-            state.attemptSignal.removeEventListener('abort', onAbort);
-            fn();
-          };
-          const onAbort = () => {
-            if (state.externalSignal?.aborted) {
-              finish(() => reject(new Error('Operation aborted')));
-              return;
-            }
-            const err = state.getTimeoutError();
-            if (err) {
-              finish(() => reject(makePartialTimeoutError(err)));
-            } else {
-              finish(() => reject(new Error('Operation aborted')));
-            }
-          };
-          state.attemptSignal.addEventListener('abort', onAbort, { once: true });
-          reader.read().then(
-            (res) => finish(() => resolve(res)),
-            (err) => finish(() => reject(err))
-          );
-        });
-
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          state.resetIdle();
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-          // Flush heartbeat comments immediately even before a blank line delimiter
-          if (/^:[^\n]*\n/.test(buffer)) {
-            const newlineIdx = buffer.indexOf('\n\n');
-            if (newlineIdx === -1 && buffer.split('\n').every((l) => !l || l.startsWith(':'))) {
-              emitStatus(`等待模型响应中（本批 ${state.blockCount} 块）…`);
-            }
-          }
-          let sepIdx: number;
-          while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
-            const ev = buffer.slice(0, sepIdx);
-            buffer = buffer.slice(sepIdx + 2);
-            processEventBlock(ev);
-          }
+        if (!value?.byteLength) continue;
+        state.resetIdle();
+        parser.push(decoder.decode(value, { stream: true }));
+        if (Date.now() - lastProgressAt >= STREAM_PROGRESS_INTERVAL_MS) {
+          lastProgressAt = Date.now();
+          const label = `本批 ${state.blockCount} 块`;
+          state.onStreamStatus?.(parser.content
+            ? `正在接收译文（${label}，已接收 ${parser.content.length} 字符）…`
+            : parser.reasoningChars
+              ? `模型思考中（${label}，已思考 ${parser.reasoningChars} 字符）…`
+              : `等待模型响应中（${label}）…`);
         }
       }
-      buffer += decoder.decode().replace(/\r\n/g, '\n');
-      if (buffer.trim()) {
-        processEventBlock(buffer);
-      }
-      return { content, finishReason };
+      return parser.result();
     } catch (err) {
-      try {
-        await reader.cancel?.();
-      } catch {
-        // ignore cancel errors
-      }
-      if (state.externalSignal?.aborted) {
-        throw new Error('Operation aborted');
-      }
-      if (err instanceof TranslationTimeoutError) {
-        throw err;
-      }
-      const timeoutErr = state.getTimeoutError();
-      if (timeoutErr) {
-        throw makePartialTimeoutError(timeoutErr);
-      }
+      if (state.externalSignal?.aborted) throw new Error('Operation aborted');
+      const timeout = state.getTimeoutError();
+      if (timeout) throw new TranslationTimeoutError(timeout.kind, timeout.timeoutSec,
+        parser.content.length + parser.reasoningChars, parser.content);
       throw err;
+    } finally {
+      // Some adapters never settle cancel(). Do not turn cleanup into another stalled read.
+      try { void reader.cancel?.().catch(() => {}); } catch { /* reader already closed */ }
+      try { reader.releaseLock?.(); } catch { /* adapter still has a pending read */ }
     }
   }
 
@@ -853,7 +856,7 @@ export class OpenAITranslator {
     try {
       parsed = parseJsonObjectResponse(cleaned);
     } catch {
-      throw new Error(`模型未返回合法的 JSON 修复结果：${cleaned.slice(0, 160)}`);
+      throw new Error('模型未返回合法的 JSON 修复结果');
     }
 
     const value = isSingle
@@ -875,6 +878,7 @@ export class OpenAITranslator {
       blockCount?: number;
       jsonMode?: boolean;
       temperatureOverride?: number;
+      reserve?: () => void;
     } = {}
   ): Promise<CompletionResult> {
     const {
@@ -903,8 +907,11 @@ export class OpenAITranslator {
     const timeoutSec = Math.round(this.timeoutMs / 1000);
     const totalTimeoutSec = Math.round(this.totalTimeoutMs / 1000);
 
+    let attempts = 0;
     while (true) {
       if (signal?.aborted) throw new Error('Operation aborted');
+      if (++attempts > 8) throw new Error('本次请求调整次数过多，已停止重试。');
+      options.reserve?.();
 
       const reasoning = resolveReasoningPayload({
         provider: this.provider,
@@ -925,7 +932,8 @@ export class OpenAITranslator {
       if (jsonMode && this.supportsResponseFormat) {
         bodyObj.response_format = { type: 'json_object' };
       }
-      Object.assign(bodyObj, reasoning.extraBody);
+      const extras = Object.fromEntries(Object.entries(reasoning.extraBody).filter(([key]) => !this.rejectedFields.has(key)));
+      Object.assign(bodyObj, extras);
 
       const useStream = this.streamEnabled && this.supportsStreaming;
       if (useStream) {
@@ -985,14 +993,22 @@ export class OpenAITranslator {
       try {
         let res;
         try {
-          res = await this.fetchImpl(endpoint, {
+          res = await abortable(this.fetchImpl(endpoint, {
             method: 'POST',
             headers,
             body: JSON.stringify(bodyObj),
             signal: attemptController.signal,
             timeoutMs: this.timeoutMs,
             stream: useStream,
-          });
+          }), attemptController.signal);
+          const fields = Object.entries({stream: useStream, temperature: bodyObj.temperature,
+            ...extras, response_format: bodyObj.response_format ? 'json_object' : undefined})
+            .filter(([, value]) => value !== undefined)
+            .map(([k, v]) => k + '=' + JSON.stringify(v)).join(' ');
+          if (fields !== this.lastSettings) {
+            onStreamStatus?.((this.lastSettings ? '参数调整后已发送 ' : '已发送 ') + fields + '（服务端实际采用情况未知）');
+            this.lastSettings = fields;
+          }
         } catch (err) {
           if (signal?.aborted) {
             throw new Error('Operation aborted');
@@ -1004,7 +1020,7 @@ export class OpenAITranslator {
           if (isTimeoutMessage(msg)) {
             throw new TranslationTimeoutError('first_byte', timeoutSec, 0);
           }
-          throw err;
+          throw new Error(redactDiagnostic(msg, [this.apiKey]));
         }
 
         if (signal?.aborted) {
@@ -1013,51 +1029,55 @@ export class OpenAITranslator {
 
         if (res.status === 413) return { content: '', limit: 'length' };
         if (res.status === 400 || res.status === 422) {
-          const errText = await res.text().catch(() => '');
+          const errText = await abortable(res.text().catch(() => ''), attemptController.signal);
           if (/context[_ ](?:length|window)|too many tokens|(?:prompt|input|request).{0,24}too long|maximum.{0,18}tokens/i.test(errText)) {
             return { content: '', limit: 'length' };
           }
           if (compatAdjustments < maxCompatAdjustments) {
-            if (useStream && this.supportsStreaming && /\bstream\b/i.test(errText) && /unsupported|not supported|invalid|unknown|unrecognized|cannot|does not support/i.test(errText)) {
+            if (useStream && this.supportsStreaming && rejectsField(errText, 'stream')) {
               this.supportsStreaming = false;
               compatAdjustments++;
               continue;
             }
-            const rejection = classifyReasoningRejection(errText);
-            if (rejection === 'minimal_unsupported' && this.supportsMinimalReasoning && reasoning.usedMinimalFallbackable) {
+            const rejected = Object.keys(extras).find(key => rejectsField(errText, key));
+            const rejection = rejected || rejectsField(errText, 'temperature') ? classifyReasoningRejection(errText) : null;
+            if (rejected && rejection === 'minimal_unsupported' && this.supportsMinimalReasoning && reasoning.usedMinimalFallbackable) {
               this.supportsMinimalReasoning = false;
               compatAdjustments++;
               continue;
             }
-            if ((rejection === 'reasoning_unsupported' || rejection === 'minimal_unsupported') && this.supportsReasoningParam && Object.keys(reasoning.extraBody).length > 0) {
-              this.supportsReasoningParam = false;
+            if (rejected && (rejection === 'reasoning_unsupported' || rejection === 'minimal_unsupported')) {
+              this.rejectedFields.add(rejected);
+              if (rejected !== 'thinking_budget') this.supportsReasoningParam = false;
               compatAdjustments++;
               continue;
             }
-            if (rejection === 'temperature_unsupported' && this.supportsTemperature && bodyObj.temperature !== undefined) {
+            if (rejection === 'temperature_unsupported' && this.supportsTemperature && bodyObj.temperature !== undefined && rejectsField(errText, 'temperature')) {
               this.supportsTemperature = false;
               compatAdjustments++;
               continue;
             }
-            if (jsonMode && this.supportsResponseFormat && /response_format|json_object/i.test(errText)) {
+            if (jsonMode && this.supportsResponseFormat && rejectsField(errText, 'response_format|json_object')) {
               this.supportsResponseFormat = false;
               compatAdjustments++;
               continue;
             }
           }
-          throw new Error(`LLM request failed (${res.status}) [POST ${endpoint}]: ${errText || res.statusText}`);
+          throw httpFailure(res.status, endpoint, this.apiKey);
         }
 
-        if ((res.status === 429 || res.status >= 500) && networkRetry < 2) {
+        if ((res.status === 429 || [500, 502, 503, 504].includes(res.status)) && networkRetry < 2) {
+          const delay = backoff(res.headers.get('retry-after'), networkRetry);
+          if (delay > 60_000) throw new Error('LLM request failed (' + res.status + ')，服务端要求等待超过 60 秒，请稍后再试。');
           clearTimers();
+          attemptController.abort();
           networkRetry++;
-          await this.sleepImpl(1000 * Math.pow(2, networkRetry - 1), signal);
+          await abortable(this.sleepImpl(delay, signal), signal);
           continue;
         }
 
         if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          throw new Error(`LLM request failed (${res.status}) [POST ${endpoint}]: ${errText || res.statusText}`);
+          throw httpFailure(res.status, endpoint, this.apiKey);
         }
 
         const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
@@ -1082,18 +1102,24 @@ export class OpenAITranslator {
           finishReason = streamed.finishReason;
         } else if (isEventStream) {
           resetIdle();
-          const rawSse = await res.text();
+          const rawSse = await abortable(res.text(), attemptController.signal);
           const parsed = parseSseText(rawSse);
           content = parsed.content;
           finishReason = parsed.finishReason;
         } else {
           resetIdle();
-          const data = (await res.json()) as OpenAIChatResponse;
-          const choice = data.choices?.[0];
+          let data: OpenAIChatResponse;
+          try { data = (await abortable(res.json(), attemptController.signal)) as OpenAIChatResponse; }
+          catch (err) {
+            if (attemptController.signal.aborted) throw err;
+            throw new Error('模型返回的 JSON 响应无法读取。');
+          }
+          const choice = checkedChoice(data);
           content = choice?.message?.content ?? '';
           finishReason = choice?.finish_reason ?? undefined;
         }
 
+        if (signal?.aborted || attemptController.signal.aborted) throw new Error('Operation aborted');
         if (finishReason === 'length' || finishReason === 'max_tokens') {
           return { content, finishReason, limit: 'length' };
         }
@@ -1102,7 +1128,9 @@ export class OpenAITranslator {
         if (signal?.aborted) {
           throw new Error('Operation aborted');
         }
-        if (err instanceof TranslationTimeoutError) {
+        const timeout = err instanceof TranslationTimeoutError ? err : timeoutError as TranslationTimeoutError | null;
+        if (timeout) {
+          const err = timeout;
           if (err.partialContent.trim()) {
             return {
               content: err.partialContent,
@@ -1114,7 +1142,7 @@ export class OpenAITranslator {
             clearTimers();
             timeoutRetry++;
             onStreamStatus?.(`等待响应超时，正在第 ${timeoutRetry} 次自动重试…`);
-            await this.sleepImpl(1000, signal);
+            await abortable(this.sleepImpl(1000, signal), signal);
             continue;
           }
           return {
@@ -1126,6 +1154,7 @@ export class OpenAITranslator {
         throw err;
       } finally {
         clearTimers();
+        attemptController.abort();
         signal?.removeEventListener('abort', onExternalAbort);
       }
     }
@@ -1135,7 +1164,8 @@ export class OpenAITranslator {
     batch: SourceBlock[],
     context: string[],
     signal?: AbortSignal,
-    onStreamStatus?: (message: string) => void
+    onStreamStatus?: (message: string) => void,
+    reserve?: () => void
   ): Promise<BatchResponse> {
     const payloadObj = Object.fromEntries(batch.map((b) => [b.id, b.src]));
     const userParts: string[] = [];
@@ -1149,7 +1179,7 @@ export class OpenAITranslator {
       ],
       {
         signal,
-        onStreamStatus,
+        onStreamStatus, reserve,
         blockCount: batch.length,
         jsonMode: true,
       }

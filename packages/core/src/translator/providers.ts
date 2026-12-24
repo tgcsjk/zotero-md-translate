@@ -71,7 +71,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     category: 'domestic',
     defaultBaseUrl: 'https://api.deepseek.com/v1',
     defaultModel: 'deepseek-chat',
-    modelPlaceholder: 'deepseek-chat / deepseek-reasoner',
+    modelPlaceholder: 'deepseek-flash / deepseek-v4-pro / deepseek-chat / deepseek-reasoner',
     requiresApiKey: true,
     apiKeyPlaceholder: 'sk-...',
   },

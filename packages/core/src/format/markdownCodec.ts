@@ -7,8 +7,57 @@ import type {
 } from '../types.js';
 
 const MAX_SRC_LEN = 3600;
-const BLOCK_ANCHOR_RE = /^<!--\s*zt:([A-Za-z0-9._-]+)((?:\s+(?:p=?\d+|keep))*)\s*-->\s*$/gm;
-const META_COMMENT_RE = /<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)\r?\n?\s*-->\s*$/;
+const VALID_ID = /^[A-Za-z0-9._-]+$/;
+
+// Scan physical lines once. Protocol examples in fenced code are user content.
+export function inspectMarkdown(markdown: string) {
+  const anchors: RegExpExecArray[] = [];
+  let metaMatch: RegExpExecArray | null = null;
+  let fence = '';
+  let unsafe = false;
+  let hasMeta = false;
+  for (const row of markdown.matchAll(/^.*$/gm)) {
+    const line = row[0];
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      continue;
+    }
+    if (!/^\s*<!--\s*zt(?:-meta)?:/.test(line)) continue;
+    const start = row.index!;
+    if (/^\s*<!--\s*zt-meta:/.test(line)) {
+      if (hasMeta) unsafe = true;
+      hasMeta = true;
+      const match = /^\s*<!--\s*zt-meta:v1\s*\r?\n([\s\S]*?)-->/.exec(markdown.slice(start));
+      if (!match) { unsafe = true; continue; }
+      match.index = start;
+      metaMatch ??= match;
+      try {
+        const parsed = JSON.parse(match[1]);
+        if (parsed?.version !== 1 || !Array.isArray(parsed.blocks) ||
+            parsed.blocks.some((b: ZmtMetaBlock) => typeof b?.id !== 'string' || !VALID_ID.test(b.id)) ||
+            new Set(parsed.blocks.map((b: ZmtMetaBlock) => b.id)).size !== parsed.blocks.length) unsafe = true;
+      } catch { unsafe = true; }
+      continue;
+    }
+    if (hasMeta) continue;
+    const anchor = /^<!--\s*zt:([A-Za-z0-9._-]+)((?:\s+(?:p=?\d+|keep))*)\s*-->\s*$/.exec(line);
+    if (!anchor) { unsafe = true; continue; }
+    anchor.index = start;
+    anchors.push(anchor);
+  }
+  if (fence || new Set(anchors.map(a => a[1])).size !== anchors.length) unsafe = true;
+  return { anchors, metaMatch, hasMeta, unsafe };
+}
+
+function safeBlockBody(text: string): boolean {
+  const scan = inspectMarkdown(text);
+  return !scan.unsafe && !scan.hasMeta && !scan.anchors.length;
+}
 
 function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
@@ -18,6 +67,11 @@ export function truncateSourceText(text: string, maxLen = MAX_SRC_LEN): string {
   const collapsed = collapseWhitespace(text);
   if (collapsed.length <= maxLen) return collapsed;
   return collapsed.slice(0, maxLen).trimEnd();
+}
+export function sourceIndexFields(block: { src: string; sourceLength?: number }) {
+  const normalized = collapseWhitespace(block.src);
+  const length = Math.max(block.sourceLength ?? 0, normalized.length);
+  return { src: truncateSourceText(normalized), ...(length >= 1599 ? { sourceLength: length } : {}) };
 }
 
 /**
@@ -50,7 +104,7 @@ export function serializeZmtMarkdown(
       id: b.id,
       page: b.page,
       type: b.type,
-      src: truncateSourceText(b.src),
+      ...sourceIndexFields(b),
     };
     if (b.bbox) {
       metaBlock.bbox = b.bbox.map((v) => Math.round(v)) as [number, number, number, number];
@@ -76,8 +130,13 @@ export function serializeZmtMarkdown(
   const metaJson = escapeForHtmlComment(JSON.stringify(meta));
 
   const sections: string[] = [];
+  const ids = new Set<string>();
   for (const block of blocks) {
     const rendered = formatBlockMarkdown(block);
+    if (!VALID_ID.test(block.id) || ids.has(block.id) || !safeBlockBody(rendered)) {
+      throw new Error('段落标识重复、无效或含有未闭合代码及保留的定位标记，已停止写入。');
+    }
+    ids.add(block.id);
     if (!rendered) continue;
     sections.push(`<!-- zt:${block.id} -->\n${rendered}`);
   }
@@ -159,10 +218,10 @@ export interface ParsedAnchorSection {
 }
 
 export function parseAnchorSectionList(body: string): ParsedAnchorSection[] {
-  BLOCK_ANCHOR_RE.lastIndex = 0;
+  const { anchors, metaMatch } = inspectMarkdown(body);
+  if (metaMatch) body = body.slice(0, metaMatch.index);
   const matches: Array<{ id: string; pageHint?: number; keep?: boolean; start: number; contentStart: number }> = [];
-  let match: RegExpExecArray | null;
-  while ((match = BLOCK_ANCHOR_RE.exec(body)) !== null) {
+  for (const match of anchors) {
     const flags = match[2] || '';
     const pageMatch = flags.match(/\bp=?(\d+)\b/i);
     const rawPage = pageMatch ? Number(pageMatch[1]) : undefined;
@@ -233,7 +292,7 @@ function blocksFromAnchoredBody(body: string): TranslatedBlock[] {
 }
 
 export function parseZmtMarkdown(markdown: string): ZmtDocument {
-  const metaMatch = markdown.match(META_COMMENT_RE);
+  const { metaMatch } = inspectMarkdown(markdown);
 
   if (!metaMatch) {
     const blocks = blocksFromAnchoredBody(markdown);
@@ -260,6 +319,7 @@ export function parseZmtMarkdown(markdown: string): ZmtDocument {
   let parsedMeta: ZmtDocumentMeta;
   try {
     parsedMeta = JSON.parse(rawJson) as ZmtDocumentMeta;
+    if (!Array.isArray(parsedMeta?.blocks) || parsedMeta.blocks.some(b => typeof b?.id !== 'string')) throw new Error('Invalid index');
   } catch {
     // Fallback if metadata JSON was manually corrupted
     const blocks = splitPlainMarkdownToBlocks(body);
@@ -300,6 +360,7 @@ export function parseZmtMarkdown(markdown: string): ZmtDocument {
       ...(mb.level !== undefined ? { level: mb.level } : {}),
       ...(mb.role ? { role: mb.role } : {}),
       src: mb.src ?? '',
+      ...(Number.isSafeInteger(mb.sourceLength) ? { sourceLength: mb.sourceLength } : {}),
       translated,
     });
   }
@@ -350,23 +411,11 @@ export function replaceBlockInZmtMarkdown(
     page: 0,
     src: '',
   } as TranslatedBlock);
-  if (!formatted) return null;
-
-  const metaMatch = markdown.match(META_COMMENT_RE);
-  const bodyPart = metaMatch && metaMatch.index !== undefined ? markdown.slice(0, metaMatch.index) : markdown;
-  const metaSuffix = metaMatch && metaMatch.index !== undefined ? markdown.slice(metaMatch.index) : '';
-
-  BLOCK_ANCHOR_RE.lastIndex = 0;
-  const anchors: Array<{ id: string; flags: string; start: number; end: number }> = [];
-  let match: RegExpExecArray | null;
-  while ((match = BLOCK_ANCHOR_RE.exec(bodyPart)) !== null) {
-    anchors.push({
-      id: match[1],
-      flags: match[2] || '',
-      start: match.index,
-      end: match.index + match[0].length,
-    });
-  }
+  if (!formatted || updatedBlock.id !== blockId || !safeBlockBody(formatted)) return null;
+  const { anchors: matches, metaMatch, unsafe } = inspectMarkdown(markdown);
+  if (unsafe) return null;
+  const bodyPart = markdown.slice(0, metaMatch?.index ?? markdown.length);
+  const anchors = matches.map(m => ({ id: m[1], flags: m[2], start: m.index, end: m.index + m[0].length }));
 
   const targetIdx = anchors.findIndex((a) => a.id === blockId);
   if (targetIdx === -1) return null;
@@ -383,8 +432,9 @@ export function replaceBlockInZmtMarkdown(
     ? `<!-- zt:${blockId} ${keptFlags.join(' ')} -->`
     : `<!-- zt:${blockId} -->`;
 
-  const hasFollowing = targetIdx + 1 < anchors.length || metaSuffix.length > 0;
-  const replacement = `${anchorLine}\n${formatted}${hasFollowing ? '\n\n' : '\n'}`;
-
-  return bodyPart.slice(0, target.start) + replacement + bodyPart.slice(sectionEnd) + metaSuffix;
+  const gap = bodyPart.slice(target.end, sectionEnd);
+  const newline = gap.startsWith('\r\n') ? '\r\n' : '\n';
+  const trailing = gap.trim() ? gap.slice(gap.trimEnd().length) : newline + newline;
+  const replacement = anchorLine + newline + formatted.replace(/\r?\n/g, newline) + trailing;
+  return markdown.slice(0, target.start) + replacement + markdown.slice(sectionEnd);
 }

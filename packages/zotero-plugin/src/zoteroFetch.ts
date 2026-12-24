@@ -38,6 +38,7 @@ function wrapFetchResponse(res: Response, signal?: AbortSignal): HttpResponseLik
                 const local = resChunk.value ? toLocalUint8Array(resChunk.value) : null;
                 return { done: false, value: local ?? new Uint8Array(0) };
               },
+            releaseLock: () => reader.releaseLock(),
               async cancel(reason?: unknown): Promise<void> {
                 try {
                   await reader.cancel(reason);
@@ -65,14 +66,14 @@ function wrapFetchResponse(res: Response, signal?: AbortSignal): HttpResponseLik
     },
     body,
     async text(): Promise<string> {
-      return await res.text();
+      return raceWithAbort(res.text(), signal);
     },
     async json(): Promise<unknown> {
-      const text = await res.text();
+      const text = await raceWithAbort(res.text(), signal);
       return JSON.parse(text);
     },
     async arrayBuffer(): Promise<ArrayBuffer> {
-      const ab = await res.arrayBuffer();
+      const ab = await raceWithAbort(res.arrayBuffer(), signal);
       const local = toLocalUint8Array(ab);
       if (!local) {
         throw new Error('Failed to decode binary HTTP response into local Uint8Array.');
@@ -137,15 +138,25 @@ async function requestViaZoteroHTTP(
     options.body = body;
   }
 
+  if (init?.signal?.aborted) throw new Error('Operation aborted');
   let xhr;
+  let cancel: (() => void) | undefined;
+  const onAbort = () => { try { cancel?.(); } catch { /* already settled */ } };
+  init?.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    xhr = await raceWithAbort(Zotero.HTTP.request(method, url, options), init?.signal);
+    const request = { ...options, cancellerReceiver: (fn: () => void) => {
+      cancel = fn;
+      if (init?.signal?.aborted) onAbort();
+    }};
+    xhr = await raceWithAbort(Zotero.HTTP.request(method, url, request), init?.signal);
   } catch (err) {
     if (init?.signal?.aborted) {
       throw new Error('Operation aborted');
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     throw new Error(`网络请求失败 [${method} ${sanitizeUrl(url)}]：${rawMsg}`);
+  } finally {
+    init?.signal?.removeEventListener('abort', onAbort);
   }
 
   const status = Number(xhr.status ?? 0);

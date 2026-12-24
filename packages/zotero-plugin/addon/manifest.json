@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero MD Translate",
-  "version": "0.3.2",
+  "version": "0.3.6",
   "description": "Side-by-side Markdown translation for Zotero PDF Reader with selection-to-translation sync and local Agent HTTP API.",
   "author": "tgcsjk",
   "homepage_url": "https://github.com/tgcsjk/zotero-md-translate",

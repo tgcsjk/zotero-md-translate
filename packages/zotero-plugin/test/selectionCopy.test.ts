@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { renderMarkdownToHtml } from '../src/markdownPanelView';
+import { describe, expect, it, vi } from 'vitest';
+import { MarkdownPanelView, renderMarkdownToHtml } from '../src/markdownPanelView';
 import {
   extractSelectionFormats,
   latexToPlainText,
@@ -375,6 +375,51 @@ function findFirstText(node: MiniNode): MiniText | null {
   }
   return null;
 }
+
+it('writes only on an explicit copy command, leaves focus changes alone and keeps both context formats', () => {
+  const { doc, content, sources } = buildRenderedContent([{ id: 'b0', md: '示例 $x$' }]);
+  const range = doc.createRange();
+  range.selectNodeContents(content);
+  Object.assign(range, { commonAncestorContainer: content });
+  const handlers = new Map<string, (event: unknown) => void>();
+  const listen = (type: string, handler: (event: unknown) => void) => handlers.set(type, handler);
+  const host = { isConnected: true };
+  const shadow = {
+    addEventListener: listen, activeElement: null as MiniElement | null,
+    getSelection: () => ({ rangeCount: 1, isCollapsed: false, getRangeAt: () => range }),
+  };
+  const write = vi.fn();
+  const view = Object.assign(Object.create(MarkdownPanelView.prototype), {
+    ownerDoc: Object.assign(doc, { addEventListener: listen }), shadow, hostEl: host,
+    contentEl: Object.assign(content, { addEventListener: listen }), cleanupContextListeners: [],
+    callbacks: {}, blockSources: sources, hideContextMenu: vi.fn(), writeClipboardText: write, showNotice: vi.fn(),
+  });
+  view.attachCopyShortcutHandlers();
+  const event = { key: 'c', ctrlKey: true, isTrusted: true, target: content, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+  const setData = vi.fn();
+  for (const name of ['mousedown','mousemove','mouseup','selectionchange','dblclick','contextmenu']) handlers.get(name)?.(event);
+  handlers.get('copy')!({ ...event, isTrusted: false, clipboardData: { setData } });
+  handlers.get('copy')!(event);
+  handlers.get('keydown')!({ ...event, isTrusted: false });
+  expect(write).not.toHaveBeenCalled();
+  expect(setData).not.toHaveBeenCalled();
+  expect(view.showNotice).not.toHaveBeenCalled();
+  handlers.get('keydown')!(event);
+  handlers.get('keydown')!(event);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0][0]).toBe('示例 x');
+  shadow.activeElement = new MiniElement(doc, 'input');
+  const preventDefault = vi.fn();
+  handlers.get('keydown')!({ ...event, preventDefault });
+  handlers.get('copy')!({ ...event, preventDefault, clipboardData: { setData } });
+  expect(preventDefault).not.toHaveBeenCalled();
+  shadow.activeElement = null;
+  handlers.get('copy')!({ ...event, clipboardData: { setData } });
+  expect(setData).toHaveBeenCalledWith('text/plain', '示例 x');
+  view.copySelection('plain');
+  view.copySelection('markdown');
+  expect(write.mock.calls.map(c => c[0])).toEqual(['示例 x','示例 x','示例 $x$']);
+});
 
 describe('latexToPlainText', () => {
   it('converts Greek letters, operators, fractions, roots, and super/subscripts cleanly', () => {

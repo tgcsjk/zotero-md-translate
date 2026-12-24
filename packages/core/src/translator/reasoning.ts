@@ -122,9 +122,12 @@ export function resolveReasoningPayload(params: ResolveReasoningParams): Resolve
       ? params.provider
       : inferProviderFromBaseUrl(params.baseUrl);
 
-  // OpenAI o1/o3/o4 reject non-default temperature even when reasoning params are disabled
+  const deepSeekEffort = effectiveProvider === 'deepseek' &&
+    /^deepseek-(?:flash|v4(?:[.-]1)?-(?:flash|pro))(?:$|-)/.test(baseName);
+  const claudeFixedTemp = effectiveProvider === 'anthropic' &&
+    /^claude-(?:mythos|(?:opus-|sonnet-|haiku-)?(?:4[.-](?:[789]|\d{2,})|[5-9])(?:$|[.-]))/.test(baseName);
   const alwaysOmitTemp =
-    isOpenAiReasoningSeries(modelLower) ||
+    deepSeekEffort || claudeFixedTemp || isOpenAiReasoningSeries(modelLower) ||
     (effectiveProvider === 'openai' && isGpt5Series(modelLower));
 
   if (params.effort === 'auto' || params.supportsReasoning === false) {
@@ -190,16 +193,8 @@ export function resolveReasoningPayload(params: ResolveReasoningParams): Resolve
 
   // --- Anthropic (OpenAI compatible) ---
   if (effectiveProvider === 'anthropic') {
-    if (!isClaudeThinkingCapable(modelLower)) {
-      return { extraBody: {}, omitTemperature: false };
-    }
-    if (effort === 'minimal') {
-      return { extraBody: {}, omitTemperature: false };
-    }
-    return {
-      extraBody: { reasoning_effort: effort },
-      omitTemperature: true,
-    };
+    // Claude's OpenAI compatibility layer ignores reasoning_effort.
+    return { extraBody: {}, omitTemperature: alwaysOmitTemp };
   }
 
   // --- DashScope / SiliconFlow ---
@@ -247,6 +242,9 @@ export function resolveReasoningPayload(params: ResolveReasoningParams): Resolve
 
   // --- DeepSeek ---
   if (effectiveProvider === 'deepseek') {
+    if (deepSeekEffort) {
+      return { extraBody: { reasoning_effort: effort === 'minimal' || effort === 'low' ? 'low' : 'high' }, omitTemperature: true };
+    }
     if (baseName === 'deepseek-chat' || isDeepSeekV3Hybrid(modelLower)) {
       if (effort === 'minimal') {
         return { extraBody: {}, omitTemperature: false };

@@ -1,4 +1,5 @@
 import {
+  inspectMarkdown,
   parseZmtMarkdown,
   serializeZmtMarkdown,
   type MetaWithoutBlocks,
@@ -6,6 +7,9 @@ import {
   type ZmtDocument,
 } from '@zmt/core';
 import {
+  claimDocument,
+  commitDocument,
+  readRevision,
   findTranslationAttachment,
   getPdfContext,
   normalizeFsPath,
@@ -14,7 +18,7 @@ import {
 } from './attachmentStore';
 import { extractBlocksFromReader } from './pdfjsExtractor';
 import { createMinerUParser, MissingMinerUTokenError } from './mineruDownload';
-import { getPluginConfig } from './prefs';
+import { getPluginConfig, safeDiagnostic } from './prefs';
 import type { ReaderController } from './readerController';
 import { safeParseQueryString, toLocalUint8Array } from './runtimeCompat';
 import type { ZoteroItemLike, ZoteroReaderLike, ZoteroServerEndpointConstructor, ZoteroServerRequest } from './zoteroTypes';
@@ -92,17 +96,53 @@ function parseQuery(request: ZoteroServerRequest): Record<string, string> {
   return out;
 }
 
+class InvalidRequest extends Error {}
+
 function parseJsonBody(request: ZoteroServerRequest): Record<string, unknown> {
-  if (!request.data) return {};
-  if (typeof request.data === 'string') {
-    const trimmed = request.data.trim();
-    if (!trimmed) return {};
-    return JSON.parse(trimmed) as Record<string, unknown>;
+  if (request.data === undefined || request.data === '') return {};
+  const body = typeof request.data === 'string' ? JSON.parse(request.data) : request.data;
+  if (!body || Array.isArray(body) || typeof body !== 'object') throw new InvalidRequest('Expected a JSON object.');
+  const data = body as Record<string, unknown>;
+  for (const key of ['force', 'refreshParse', 'replaceExisting', 'openSplitView', 'createIfMissing']) {
+    if (key in data && typeof data[key] !== 'boolean') throw new InvalidRequest(key + ' must be boolean.');
   }
-  if (typeof request.data === 'object' && !Array.isArray(request.data)) {
-    return request.data as Record<string, unknown>;
+  for (const key of ['itemKey', 'pdfPath', 'fileName', 'parser']) {
+    if (key in data && (typeof data[key] !== 'string' || !data[key].trim())) throw new InvalidRequest('Invalid ' + key);
   }
-  return {};
+  return data;
+}
+
+function validateBlocks(blocks: TranslatedBlock[]) {
+  const ids = new Set<string>();
+  for (const b of blocks) {
+    const box = b?.bbox;
+    if (!b || typeof b.id !== 'string' || !/^[\w.-]+$/.test(b.id) || ids.has(b.id) ||
+        !Number.isSafeInteger(b.page) || b.page < 0 || typeof b.src !== 'string' ||
+        typeof b.translated !== 'string' || !b.translated.trim() ||
+        !['text','heading','equation','table','list','code','footnote','figure_caption','other'].includes(b.type) ||
+        (b.level !== undefined && (!Number.isInteger(b.level) || b.level < 1 || b.level > 6)) ||
+        (box !== undefined && (!Array.isArray(box) || box.length !== 4 ||
+          box.some(v => !Number.isFinite(v) || v < 0 || v > 1000) || box[0] > box[2] || box[1] > box[3]))) {
+      throw new InvalidRequest('Invalid block content, duplicate ID, page or coordinates.');
+    }
+    ids.add(b.id);
+  }
+  if (!ids.size) throw new InvalidRequest('Empty translation.');
+}
+
+function authorizedPath(path: string): boolean {
+  return !!getPluginConfig().localApiToken ||
+    !!Zotero.getMainWindow()?.confirm(`本地工具请求读取库外 PDF，可能导入 Zotero 或提交给云解析服务。是否允许？\n${path}`);
+}
+
+async function checkPdf(path: string, external = false) {
+  if (!/\.pdf$/i.test(path) || !await IOUtils.exists(path)) throw new InvalidRequest('Expected a readable PDF.');
+  const stat = await IOUtils.stat?.(path);
+  if ((stat?.type && stat.type !== 'regular') || (external && stat?.size && stat.size > 512 * 1024 * 1024)) {
+    throw new InvalidRequest('Expected a regular PDF up to 512 MiB.');
+  }
+  const head = await IOUtils.read(path, { maxBytes: 1024 });
+  if (!String.fromCharCode(...head.slice(0, 1024)).includes('%PDF-')) throw new InvalidRequest('Invalid PDF header.');
 }
 
 async function findPdfItemByPath(pdfPath: string): Promise<ZoteroItemLike | null> {
@@ -143,6 +183,8 @@ async function resolveTargetPdf(params: {
     if (existing) return { pdfItem: existing, created: false };
 
     if (params.createIfMissing && (await IOUtils.exists(params.pdfPath))) {
+      if (!authorizedPath(params.pdfPath)) throw new InvalidRequest('PDF access not authorized.');
+      await checkPdf(params.pdfPath, true);
       const imported = await Zotero.Attachments.importFromFile({
         file: params.pdfPath,
         libraryID: Zotero.Libraries.userLibraryID,
@@ -191,7 +233,7 @@ export class LocalServer {
           const pdfItem = await Zotero.Items.getAsync(reader.itemID);
           if (pdfItem) {
             const ctx = await getPdfContext(pdfItem);
-            const mdAtt = await findTranslationAttachment(pdfItem);
+            const mdAtt = await findTranslationAttachment(pdfItem).catch(() => null);
             activePaper = {
               tabID: reader.tabID,
               pdfItemKey: pdfItem.key,
@@ -253,7 +295,7 @@ export class LocalServer {
           // Avoid listing child PDF attachment separately when parent already returned
           if (item.isAttachment() && item.parentID) continue;
           const ctx = await getPdfContext(pdf);
-          const mdAtt = await findTranslationAttachment(pdf);
+          const mdAtt = await findTranslationAttachment(pdf).catch(() => null);
           results.push({
             itemKey: item.key,
             pdfItemKey: pdf.key,
@@ -286,19 +328,22 @@ export class LocalServer {
           const parserChoice = typeof body.parser === 'string' ? body.parser.toLowerCase() : getPluginConfig().parserProvider;
 
           let pdfItem: ZoteroItemLike | null = null;
-          let resolvedPath = pdfPath;
+          if (!['pdfjs', 'mineru'].includes(parserChoice)) throw new InvalidRequest('Invalid parser.');
+          let resolvedPath = '';
 
           if (itemKey || pdfPath) {
             const target = await resolveTargetPdf({ itemKey, pdfPath });
             if (target) {
               pdfItem = target.pdfItem;
-              resolvedPath = (await target.pdfItem.getFilePathAsync()) || resolvedPath;
+              resolvedPath = (await target.pdfItem.getFilePathAsync()) || '';
+            } else if (!itemKey && pdfPath && request.method === 'POST' && parserChoice === 'mineru' && authorizedPath(pdfPath)) {
+              resolvedPath = pdfPath;
             }
           } else {
             const active = getActiveReader();
             if (active) {
               pdfItem = (await Zotero.Items.getAsync(active.itemID)) || null;
-              if (pdfItem) resolvedPath = (await pdfItem.getFilePathAsync()) || resolvedPath;
+              if (pdfItem?.isPDFAttachment()) resolvedPath = (await pdfItem.getFilePathAsync()) || '';
             }
           }
 
@@ -322,6 +367,7 @@ export class LocalServer {
           if (!resolvedPath || !(await IOUtils.exists(resolvedPath))) {
             return jsonResponse(404, { error: 'Local PDF file not found.' });
           }
+          await checkPdf(resolvedPath, !pdfItem);
           const rawPdf = await IOUtils.read(resolvedPath);
           const pdfBytes = toLocalUint8Array(rawPdf);
           if (!pdfBytes || pdfBytes.byteLength === 0) {
@@ -338,7 +384,7 @@ export class LocalServer {
           });
         } catch (err) {
           if (err instanceof MissingMinerUTokenError) return jsonResponse(400, { error: err.message });
-          return jsonResponse(500, { error: err instanceof Error ? err.message : String(err) });
+          return jsonResponse(err instanceof InvalidRequest || err instanceof SyntaxError ? 400 : 500, { error: safeDiagnostic(err) });
         }
       },
     });
@@ -356,7 +402,7 @@ export class LocalServer {
           const body = parseJsonBody(request);
           const itemKey = typeof body.itemKey === 'string' ? body.itemKey.trim() : '';
           const pdfPath = typeof body.pdfPath === 'string' ? body.pdfPath.trim() : '';
-          const force = Boolean(body.force);
+          const force = body.force === true;
 
           let pdfItem: ZoteroItemLike | null = null;
           if (itemKey || pdfPath) {
@@ -375,6 +421,9 @@ export class LocalServer {
             return jsonResponse(404, { error: 'Target PDF item not found in Zotero.' });
           }
 
+          if (!pdfItem.isPDFAttachment()) throw new InvalidRequest('Expected a PDF attachment.');
+          const file = await pdfItem.getFilePathAsync();
+          if (file && getPluginConfig().parserProvider === 'mineru') await checkPdf(file);
           const reader = await Zotero.Reader.open(pdfItem.id);
           if (!reader) {
             return jsonResponse(500, { error: 'Failed to open Zotero reader for target PDF.' });
@@ -394,7 +443,7 @@ export class LocalServer {
             blockCount: res.blockCount,
           });
         } catch (err) {
-          return jsonResponse(500, { error: err instanceof Error ? err.message : String(err) });
+          return jsonResponse(err instanceof InvalidRequest || err instanceof SyntaxError ? 400 : 500, { error: safeDiagnostic(err) });
         }
       },
     });
@@ -410,27 +459,21 @@ export class LocalServer {
 
         try {
           const body = parseJsonBody(request);
-          const target = await resolveTargetPdf({
-            itemKey: typeof body.itemKey === 'string' ? body.itemKey.trim() : undefined,
-            pdfPath: typeof body.pdfPath === 'string' ? body.pdfPath.trim() : undefined,
-            createIfMissing: Boolean(body.createIfMissing),
-            title: typeof body.title === 'string' ? body.title.trim() : undefined,
-          });
-
-          if (!target) {
-            return jsonResponse(404, {
-              error: 'Target PDF item not found. Pass a valid itemKey, pdfPath, or set createIfMissing: true.',
-            });
-          }
-
           let markdown: string;
           let zmtDoc: ZmtDocument;
 
           if (typeof body.markdown === 'string' && body.markdown.trim()) {
             markdown = body.markdown;
+            if (inspectMarkdown(markdown).unsafe) throw new InvalidRequest('Ambiguous Markdown structure.');
             zmtDoc = parseZmtMarkdown(markdown);
+            validateBlocks(zmtDoc.blocks);
           } else if (Array.isArray(body.blocks) && body.blocks.length > 0) {
             const blocks = body.blocks as TranslatedBlock[];
+            validateBlocks(blocks);
+            if (blocks.some(b => {
+              const scan = inspectMarkdown(b.translated);
+              return scan.unsafe || scan.hasMeta || scan.anchors.length;
+            })) throw new InvalidRequest('Reserved block markup.');
             const metaInput = (body.meta && typeof body.meta === 'object'
               ? body.meta
               : {}) as MetaWithoutBlocks;
@@ -451,13 +494,25 @@ export class LocalServer {
             });
           }
 
-          const saved = await saveTranslation(target.pdfItem, markdown, {
-            replaceExisting: body.replaceExisting !== false,
-            fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+          const target = await resolveTargetPdf({
+            itemKey: typeof body.itemKey === 'string' ? body.itemKey.trim() : undefined,
+            pdfPath: typeof body.pdfPath === 'string' ? body.pdfPath.trim() : undefined,
+            createIfMissing: body.createIfMissing === true,
+            title: typeof body.title === 'string' ? body.title.trim() : undefined,
           });
-
-          const openSplitView = body.openSplitView !== false;
-          await self.controller.notifyImported(target.pdfItem, zmtDoc, saved.filePath, openSplitView);
+          if (!target) return jsonResponse(404, { error: 'Target PDF item not found.' });
+          const release = claimDocument(target.pdfItem.id);
+          if (!release) return jsonResponse(409, { error: 'Document busy. Retry after the current operation.' });
+          let saved;
+          try {
+            const replaceExisting = body.replaceExisting !== false;
+            const expected = replaceExisting ? await readRevision(target.pdfItem) : undefined;
+            saved = await commitDocument(target.pdfItem.id, () => saveTranslation(target.pdfItem, markdown, {
+              replaceExisting, expected, fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+            }));
+            zmtDoc.markdown = saved.markdown;
+            await self.controller.notifyImported(target.pdfItem, zmtDoc, saved.filePath, body.openSplitView !== false);
+          } finally { release(); }
 
           return jsonResponse(200, {
             ok: true,
@@ -469,7 +524,7 @@ export class LocalServer {
             blockCount: zmtDoc.blocks.length,
           });
         } catch (err) {
-          return jsonResponse(500, { error: err instanceof Error ? err.message : String(err) });
+          return jsonResponse(err instanceof InvalidRequest || err instanceof SyntaxError ? 400 : 500, { error: safeDiagnostic(err) });
         }
       },
     });

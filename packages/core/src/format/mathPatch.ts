@@ -279,9 +279,14 @@ export function scanMarkdownMathSpans(markdown: string): MathSpan[] {
       }
     }
 
-    // Otherwise scan inline math spans inside this line
-    scanInlineMathInSegment(markdown, line.start, line.end, spans);
-    i++;
+    // Markdown-it scans inline expressions across soft breaks within a paragraph.
+    let last = i;
+    while (last + 1 < lines.length && lines[last].text.trim() &&
+      lines[last + 1].text.trim() && !/^\s*(?:`{3,}|~{3,}|\$\$|#{1,6}\s|>|[-+*]\s|\d+[.)]\s)/.test(lines[last + 1].text)) {
+      last++;
+    }
+    scanInlineMathInSegment(markdown, line.start, lines[last].end, spans);
+    i = last + 1;
   }
 
   return spans;
@@ -299,48 +304,10 @@ export function replaceMathSpanInBlock(
   if (spans.length === 0) return null;
 
   const targetNorm = normalizeTexWhitespace(target.tex);
-  let chosen: MathSpan | undefined;
-
-  // 1) Exact index + normalized TeX match
-  if (target.mathIndex !== undefined && spans[target.mathIndex]) {
-    const atIdx = spans[target.mathIndex];
-    if (
-      atIdx.tex.trim() === target.tex.trim() ||
-      normalizeTexWhitespace(atIdx.tex) === targetNorm
-    ) {
-      chosen = atIdx;
-    }
-  }
-
-  // 2) Best TeX match across block (preferring same kind and closest index)
-  if (!chosen) {
-    const candidates = spans.filter(
-      (s) =>
-        s.tex.trim() === target.tex.trim() ||
-        normalizeTexWhitespace(s.tex) === targetNorm
-    );
-    if (candidates.length > 0) {
-      const refIdx = target.mathIndex ?? 0;
-      candidates.sort((a, b) => {
-        const kindA = a.kind === target.kind ? 0 : 1;
-        const kindB = b.kind === target.kind ? 0 : 1;
-        if (kindA !== kindB) return kindA - kindB;
-        return Math.abs(a.index - refIdx) - Math.abs(b.index - refIdx);
-      });
-      chosen = candidates[0];
-    }
-  }
-
-  // 3) Fallback by index + kind
-  if (
-    !chosen &&
-    target.mathIndex !== undefined &&
-    spans[target.mathIndex] &&
-    spans[target.mathIndex].kind === target.kind
-  ) {
-    chosen = spans[target.mathIndex];
-  }
-
+  const candidates = spans.filter(s => s.kind === target.kind && normalizeTexWhitespace(s.tex) === targetNorm);
+  const chosen = target.mathIndex === undefined
+    ? (candidates.length === 1 ? candidates[0] : undefined)
+    : candidates.find(s => s.index === target.mathIndex);
   if (!chosen) return null;
 
   const cleaned = sanitizeRepairedTex(fixedTex, chosen.kind);
@@ -355,6 +322,9 @@ export function replaceMathSpanInBlock(
 
   const markdown =
     blockMarkdown.slice(0, chosen.start) + replacement + blockMarkdown.slice(chosen.end);
+  const verified = scanMarkdownMathSpans(markdown);
+  if (verified.length !== spans.length || verified[chosen.index]?.kind !== chosen.kind ||
+      normalizeTexWhitespace(verified[chosen.index].tex) !== normalizeTexWhitespace(cleaned)) return null;
   return { markdown, span: chosen, replacement };
 }
 
@@ -372,15 +342,16 @@ export function looksLikeBrokenLatexSnippet(text: string): boolean {
   return LATEX_SNIPPET_RE.test(t);
 }
 
-function extractProseOutsideMath(snippet: string): string {
-  return snippet
-    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
-    .replace(/\$(?!\s)(?:\\.|[^$\\])+?(?<!\s)\$/g, ' ')
-    .replace(/\$/g, ' ')
-    .replace(/\\[A-Za-z]+/g, ' ')
-    .replace(/[{}_^~]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+// Preserve every character between formulas, including units, punctuation and negations.
+// Also recognize the common malformed "$ x $" form, which the renderer rejects.
+function surroundingText(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (const m of text.matchAll(/(?<!\\)(\${1,2})((?:\\.|[^$\\])+?)\1/g)) {
+    parts.push(text.slice(start, m.index));
+    start = m.index! + m[0].length;
+  }
+  return [...parts, text.slice(start)];
 }
 
 function commonSuffixOverlap(haystackLeft: string, hintBefore: string): number {
@@ -407,14 +378,7 @@ function commonPrefixOverlap(haystackRight: string, hintAfter: string): number {
   return score;
 }
 
-function countCjkChars(text: string): string {
-  return (text.match(/[\u4e00-\u9fff]+/g) ?? []).join('');
-}
-
-/**
- * Safely replaces a raw malformed formula snippet in a block's Markdown while enforcing
- * that surrounding CJK prose outside math spans is not altered.
- */
+/** Reject ambiguous selections and any changes outside the selected formulas. */
 export function replaceRawFormulaSnippetInBlock(
   blockMarkdown: string,
   rawSnippet: string,
@@ -436,8 +400,10 @@ export function replaceRawFormulaSnippetInBlock(
   if (hits.length === 0) return null;
 
   let chosenStart = hits[0];
-  if (hits.length > 1 && (hints?.before || hints?.after)) {
-    let bestScore = -1;
+  if (hits.length > 1) {
+    if (!hints?.before && !hints?.after) return null;
+    let bestScore = 0;
+    let tied = false;
     for (const h of hits) {
       const sBefore = hints.before ? commonSuffixOverlap(blockMarkdown.slice(0, h), hints.before) : 0;
       const sAfter = hints.after
@@ -447,16 +413,21 @@ export function replaceRawFormulaSnippetInBlock(
       if (total > bestScore) {
         bestScore = total;
         chosenStart = h;
-      }
+        tied = false;
+      } else if (total === bestScore) tied = true;
     }
+    if (tied || !bestScore) return null;
   }
 
-  // Prose invariance guard: CJK prose outside math must stay intact
-  const origCjk = countCjkChars(extractProseOutsideMath(needle));
-  const fixedCjk = countCjkChars(extractProseOutsideMath(fixed));
-  if (origCjk !== fixedCjk) {
-    return null;
-  }
+  const spans = scanMarkdownMathSpans(fixed);
+  if (!spans.length || spans.some(s => !s.tex.trim())) return null;
+  const before = surroundingText(needle);
+  const after = surroundingText(fixed);
+  if (before.length === 1) {
+    // Undelimited or unbalanced TeX: allow wrapping, never guess how much is prose.
+    if (fixed.replace(/\$/g, '').trim() !== needle.replace(/\$/g, '').trim()) return null;
+  } else if (after.length !== spans.length + 1 || JSON.stringify(before) !== JSON.stringify(after)) return null;
+  if (after.some(part => /(?<!\\)\$(?!\d)/.test(part))) return null;
 
   const end = chosenStart + needle.length;
   return {

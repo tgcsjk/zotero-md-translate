@@ -67,6 +67,14 @@ function updateProviderHints(doc: Document, providerId: LlmProviderId): void {
   }
 }
 
+function origin(url: string) {
+  try {
+    const parsed = new URL(url);
+    if (/^https?:$/.test(parsed.protocol) && !parsed.username && !parsed.password) return parsed.origin;
+  } catch { /* allow a partially typed address */ }
+  return '';
+}
+
 function loadAndBind(doc?: Document): void {
   const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined);
   if (!targetDoc) return;
@@ -104,15 +112,20 @@ function loadAndBind(doc?: Document): void {
 
   const currentBaseUrl = String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim();
   const savedProvider = getPref<string>('llmProvider', PREF_DEFAULTS.llmProvider);
-  let activeProvider: LlmProviderId = resolveEffectiveProvider(savedProvider, currentBaseUrl);
+  const initialProvider = resolveEffectiveProvider(savedProvider, currentBaseUrl);
+  root.dataset.zmtActiveProvider = initialProvider;
+  const state = {
+    get provider() { return root.dataset.zmtActiveProvider as LlmProviderId; },
+    set provider(value: LlmProviderId) { root.dataset.zmtActiveProvider = value; },
+  };
   let profiles: LlmProviderProfileMap = getProviderProfiles();
 
   // Seamless migration: archive existing single-provider settings if no profile saved yet
-  if (!profiles[activeProvider] && (currentBaseUrl || keyInput?.value || modelInput?.value)) {
+  if (!profiles[state.provider] && (currentBaseUrl || keyInput?.value || modelInput?.value)) {
     profiles = {
       ...profiles,
-      [activeProvider]: {
-        baseUrl: currentBaseUrl || getProviderPreset(activeProvider).defaultBaseUrl,
+      [state.provider]: {
+        baseUrl: currentBaseUrl,
         apiKey: String(keyInput?.value ?? '').trim(),
         model: String(modelInput?.value ?? '').trim(),
       },
@@ -121,9 +134,9 @@ function loadAndBind(doc?: Document): void {
   }
 
   if (providerSelect) {
-    providerSelect.value = activeProvider;
+    providerSelect.value = state.provider;
   }
-  updateProviderHints(targetDoc, activeProvider);
+  updateProviderHints(targetDoc, state.provider);
 
   if (timeoutInput) {
     timeoutInput.value = String(clampTimeoutSec(timeoutInput.value));
@@ -134,6 +147,9 @@ function loadAndBind(doc?: Document): void {
   root.dataset.zmtBound = '1';
 
   const snapshotCurrentToProfile = (providerId: LlmProviderId) => {
+    const saved = getProviderProfiles()[providerId];
+    const value = urlInput?.value.trim() ?? '';
+    if (!origin(value) || (saved?.baseUrl && origin(value) !== origin(saved.baseUrl))) return;
     profiles = {
       ...getProviderProfiles(),
       [providerId]: {
@@ -146,7 +162,9 @@ function loadAndBind(doc?: Document): void {
   };
 
   const persistActiveLlmPrefs = () => {
-    setPref('llmProvider', activeProvider);
+    const lastUrl = getPref('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl);
+    if (!origin(lastUrl) || origin(lastUrl) !== origin(urlInput?.value ?? '')) setPref('llmApiKey', '');
+    setPref('llmProvider', state.provider);
     if (urlInput) setPref('llmBaseUrl', String(urlInput.value ?? '').trim());
     if (keyInput) setPref('llmApiKey', String(keyInput.value ?? '').trim());
     if (modelInput) setPref('llmModel', String(modelInput.value ?? '').trim());
@@ -173,6 +191,15 @@ function loadAndBind(doc?: Document): void {
       return;
     }
 
+    if (key === 'mineruBaseUrl') {
+      if (eventType === 'input') return;
+      const next = origin(el.value.trim());
+      if (!next || next !== origin(getPref('mineruBaseUrl', PREF_DEFAULTS.mineruBaseUrl))) {
+        setPref('mineruApiToken', '');
+        const token = targetDoc.getElementById('zmt-mineru-token') as HTMLInputElement | null;
+        if (token) token.value = '';
+      }
+    }
     const value = isCheckbox(el) ? Boolean(el.checked) : String(el.value ?? '').trim();
     setPref(key, value);
     showSavedStatus(targetDoc, '已自动保存 ✓');
@@ -191,12 +218,12 @@ function loadAndBind(doc?: Document): void {
   if (providerSelect) {
     const onProviderChange = () => {
       const selected = providerSelect.value;
-      if (!isLlmProviderId(selected) || selected === activeProvider) return;
+      if (!isLlmProviderId(selected) || selected === state.provider) return;
 
       // Save current fields under the previous provider before switching away
-      snapshotCurrentToProfile(activeProvider);
+      snapshotCurrentToProfile(state.provider);
 
-      activeProvider = selected;
+      state.provider = selected;
       const preset = getProviderPreset(selected);
       const saved = getProviderProfiles()[selected];
 
@@ -214,32 +241,39 @@ function loadAndBind(doc?: Document): void {
       if (keyInput) keyInput.value = nextApiKey;
       if (modelInput) modelInput.value = nextModel;
 
-      updateProviderHints(targetDoc, activeProvider);
+      updateProviderHints(targetDoc, state.provider);
       persistActiveLlmPrefs();
-      snapshotCurrentToProfile(activeProvider);
+      snapshotCurrentToProfile(state.provider);
       showSavedStatus(targetDoc, `已切换至 ${preset.name}（本地配置已保存）✓`);
     };
     providerSelect.addEventListener('change', onProviderChange);
     providerSelect.addEventListener('command', onProviderChange);
   }
 
-  // Editing Base URL: reverse-match provider without overwriting previous preset profile
+  // Do not bind intermediate keystrokes to any provider. Only restore a key
+  // for the identical origin, including its scheme and effective port.
   if (urlInput) {
-    const onUrlEdit = () => {
-      const newUrl = String(urlInput.value ?? '').trim();
-      const inferred = inferProviderFromBaseUrl(newUrl);
-      if (inferred !== activeProvider) {
-        activeProvider = inferred;
-        if (providerSelect) providerSelect.value = activeProvider;
-        updateProviderHints(targetDoc, activeProvider);
+    const commitUrl = () => {
+      const newUrl = urlInput.value.trim();
+      const previous = getPref('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl);
+      if (newUrl === previous) return;
+      const next = origin(newUrl);
+      const changed = !next || next !== origin(previous);
+      if (changed) {
+        state.provider = next ? inferProviderFromBaseUrl(newUrl) : 'custom';
+        const saved = getProviderProfiles()[state.provider];
+        const match = !!next && next === origin(saved?.baseUrl ?? '');
+        if (keyInput) keyInput.value = match ? saved?.apiKey ?? '' : '';
+        if (modelInput && match && saved?.model) modelInput.value = saved.model;
+        if (providerSelect) providerSelect.value = state.provider;
+        updateProviderHints(targetDoc, state.provider);
       }
       persistActiveLlmPrefs();
-      snapshotCurrentToProfile(activeProvider);
-      showSavedStatus(targetDoc, '已自动保存 ✓');
+      if (!changed) snapshotCurrentToProfile(state.provider);
+      showSavedStatus(targetDoc, changed ? '服务地址已变化，请核对密钥和模型。' : '已自动保存 ✓');
     };
-    urlInput.addEventListener('input', onUrlEdit);
-    urlInput.addEventListener('change', onUrlEdit);
-    urlInput.addEventListener('blur', onUrlEdit);
+    urlInput.addEventListener('change', commitUrl);
+    urlInput.addEventListener('blur', commitUrl);
   }
 
   // Editing API Key or Model Name: save to both active prefs and active provider profile
@@ -247,7 +281,7 @@ function loadAndBind(doc?: Document): void {
     if (!el) continue;
     const onFieldEdit = () => {
       persistActiveLlmPrefs();
-      snapshotCurrentToProfile(activeProvider);
+      snapshotCurrentToProfile(state.provider);
       showSavedStatus(targetDoc, '已自动保存 ✓');
     };
     el.addEventListener('input', onFieldEdit);

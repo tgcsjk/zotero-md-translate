@@ -140,6 +140,7 @@ export function createMinerUParser(cfg: PluginConfig, interactive: boolean, refr
     name: MINERU_PARSER_NAME,
     parse: input => parseWithMinerUCache(cfg, input, refresh, async () => {
       // Delay token validation until we know a network request is needed.
+      if (!/^https?:\/\//i.test(cfg.mineruBaseUrl)) throw new Error('请填写完整的 MinerU 服务地址。');
       if (!cfg.mineruApiToken) {
         throw new MissingMinerUTokenError('本次需要重新解析 PDF。请在插件设置中填写 MinerU API Token，或切换为 Zotero 内置 PDF.js。');
       }

@@ -1,3 +1,4 @@
+import { safeDiagnostic } from './prefs';
 import { LocalServer } from './localServer';
 import { ReaderController } from './readerController';
 
@@ -27,7 +28,7 @@ class ZoteroMdTranslateAddon {
         scripts: [`${this.rootURI}content/scripts/prefsPane.js`],
       });
     } catch (err) {
-      Zotero.logError(err);
+      Zotero.logError(new Error(safeDiagnostic(err)));
     }
 
     this.controller = new ReaderController(this.pluginID, this.rootURI, () => {
@@ -45,8 +46,8 @@ class ZoteroMdTranslateAddon {
     // Toolbar and context menus are registered via global Zotero APIs
   }
 
-  public onMainWindowUnload(_params: { window: Window }): void {
-    // Cleanup handled on shutdown
+  public onMainWindowUnload({ window }: { window: Window }): void {
+    this.controller?.disposeWindow(window);
   }
 
   public openPreferences(): void {
@@ -60,7 +61,7 @@ class ZoteroMdTranslateAddon {
         win.ZoteroPane.openPreferences(this.prefPaneID);
       }
     } catch (err) {
-      Zotero.logError(err);
+      Zotero.logError(new Error(safeDiagnostic(err)));
     }
   }
 

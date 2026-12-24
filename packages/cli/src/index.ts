@@ -1,4 +1,5 @@
 import {
+  redactDiagnostic,
   assembleZmtFromTranslatedBlocks,
   isReasoningEffort,
   MinerUCloudParser,
@@ -233,7 +234,7 @@ async function main(): Promise<void> {
           const blocks: SourceBlock[] = await parser.parse({
             pdfBytes,
             fileName: path.basename(absPdf),
-            onProgress: (ev) => console.error(`[extract] ${ev.message}`),
+            onProgress: (ev) => console.error(redactDiagnostic(`[extract] ${ev.message}`, [mineruToken, zoteroToken])),
           });
           result = {
             ok: true,
@@ -310,7 +311,7 @@ async function main(): Promise<void> {
           model: llmModel,
           targetLang,
         },
-        onProgress: (ev) => console.error(`[translate] ${ev.message}`),
+        onProgress: (ev) => console.error(redactDiagnostic(`[translate] ${ev.message}`, [mineruToken, zoteroToken])),
       });
 
       fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
@@ -424,6 +425,10 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(`[zmt error] ${err instanceof Error ? err.message : String(err)}`);
+  const { flags } = parseArgs(process.argv.slice(2));
+  console.error('[zmt error] ' + redactDiagnostic(err, [
+    flagStr(flags, 'llm-key', 'OPENAI_API_KEY'), flagStr(flags, 'mineru-token', 'MINERU_API_TOKEN'),
+    flagStr(flags, 'token', 'ZMT_LOCAL_TOKEN'),
+  ]));
   process.exit(1);
 });

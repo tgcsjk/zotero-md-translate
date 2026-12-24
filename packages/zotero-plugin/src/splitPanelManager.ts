@@ -18,7 +18,7 @@ const MIN_PANE_WIDTH = 240;
 export interface SplitPanelCallbacks {
   onRetranslate(tabID: string, refreshParse?: boolean): void;
   onStartTranslate(tabID: string): void;
-  onCopyAgentPrompt(tabID: string, refreshParse?: boolean): void;
+  onCopyAgentPrompt(tabID: string, refreshParse?: boolean, recopy?: boolean): void;
   onRefreshTranslation(tabID: string): void;
   onOpenDirectory(tabID: string): void;
   onCancel(tabID: string): void;
@@ -120,7 +120,9 @@ export class SplitPanelManager {
 
   public open(reader: ZoteroReaderLike, initialTitle?: string): void {
     const existing = this.sessions.get(reader.tabID);
-    if (existing) {
+    if (existing && (existing.pdfIframe !== reader._iframe || !existing.panelHost.isConnected)) {
+      this.close(reader.tabID);
+    } else if (existing) {
       if (initialTitle) existing.view.setTitle(initialTitle);
       return;
     }
@@ -207,7 +209,7 @@ export class SplitPanelManager {
     const viewCallbacks: PanelViewCallbacks = {
       onRetranslate: (refreshParse) => this.callbacks.onRetranslate(tabID, refreshParse),
       onStartTranslate: () => this.callbacks.onStartTranslate(tabID),
-      onCopyAgentPrompt: (refreshParse) => this.callbacks.onCopyAgentPrompt(tabID, refreshParse),
+      onCopyAgentPrompt: (refreshParse, recopy) => this.callbacks.onCopyAgentPrompt(tabID, refreshParse, recopy),
       onRefreshTranslation: () => this.callbacks.onRefreshTranslation(tabID),
       onOpenDirectory: () => this.callbacks.onOpenDirectory(tabID),
       onCancel: () => this.callbacks.onCancel(tabID),
@@ -349,7 +351,7 @@ export class SplitPanelManager {
     let overlay: HTMLElement | null = null;
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0) return;
+      if (dragging || e.button !== 0) return;
       e.preventDefault();
       dragging = true;
       session.splitter.style.background = 'rgba(37, 99, 235, 0.55)';
@@ -360,6 +362,8 @@ export class SplitPanelManager {
       doc.documentElement.appendChild(overlay);
       win.addEventListener('pointermove', onPointerMove);
       win.addEventListener('pointerup', onPointerUp);
+      win.addEventListener('pointercancel', onPointerUp);
+      win.addEventListener('blur', onPointerUp);
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -384,6 +388,8 @@ export class SplitPanelManager {
       overlay = null;
       win.removeEventListener('pointermove', onPointerMove);
       win.removeEventListener('pointerup', onPointerUp);
+      win.removeEventListener('pointercancel', onPointerUp);
+      win.removeEventListener('blur', onPointerUp);
       setPref('splitRatio', session.ratio.toFixed(3));
       this.schedulePdfResize(session, win);
     };
@@ -420,6 +426,8 @@ export class SplitPanelManager {
       session.splitter.removeEventListener('pointerleave', onLeave);
       win.removeEventListener('pointermove', onPointerMove);
       win.removeEventListener('pointerup', onPointerUp);
+      win.removeEventListener('pointercancel', onPointerUp);
+      win.removeEventListener('blur', onPointerUp);
     };
   }
 
@@ -478,8 +486,8 @@ export class SplitPanelManager {
     }
   }
 
-  public showError(tabID: string, stageLabel: string, message: string, detail?: string): void {
-    this.sessions.get(tabID)?.view.showError(stageLabel, message, detail);
+  public showError(tabID: string, stageLabel: string, message: string, detail?: string, retry?: { label: string; run: () => void }): void {
+    this.sessions.get(tabID)?.view.showError(stageLabel, message, detail, retry);
   }
 
   public showNotice(tabID: string, message: string, options?: NoticeOptions): void {
@@ -525,7 +533,10 @@ export class SplitPanelManager {
     restoreProps(session.savedParent);
     restoreProps(session.savedPdf);
 
-    if (win) this.schedulePdfResize(session, win);
+    if (win && !win.closed && session.pdfIframe.isConnected) this.schedulePdfResize(session, win);
+    if (![...this.sessions.values()].some(s => s.parent.ownerDocument === session.parent.ownerDocument)) {
+      removeGlobalFontStyles(session.parent.ownerDocument);
+    }
   }
 
   public destroyAll(): void {

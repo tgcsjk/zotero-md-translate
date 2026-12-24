@@ -20,6 +20,8 @@ export interface SourceBlock {
   type: BlockType;
   bbox?: BBox;
   src: string;
+  /** Normalized length before optional truncation in the on-disk index. */
+  sourceLength?: number;
   level?: number; // heading level 1..6 when type === 'heading'
   /** Optional parser hint for planning translation. Never used as a replacement for the anchor ID. */
   role?: 'running' | 'author' | 'affiliation' | 'reference' | 'metadata' | 'toc';
@@ -35,6 +37,7 @@ export interface ZmtMetaBlock {
   type: BlockType;
   bbox?: BBox;
   src: string;
+  sourceLength?: number;
   level?: number;
   role?: SourceBlock['role'];
 }
@@ -127,6 +130,7 @@ export type ReasoningEffort = 'auto' | 'minimal' | 'low' | 'medium' | 'high';
 export interface HttpByteStreamReader {
   read(): Promise<{ done: boolean; value?: Uint8Array }>;
   cancel?(reason?: unknown): Promise<void>;
+  releaseLock?(): void;
 }
 
 export interface ProgressEvent {
@@ -135,6 +139,8 @@ export interface ProgressEvent {
   current?: number;
   total?: number;
   partialBlocks?: TranslatedBlock[];
+  /** Session-only outcome, independent of textual equality. */
+  summary?: { translated: number; preserved: number; missingIds: string[] };
   /** When true, update transient progress status without appending a permanent log entry. */
   ephemeral?: boolean;
 }

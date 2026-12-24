@@ -26,9 +26,10 @@ export interface ZoteroItemLike {
 }
 
 export interface PdfPageLike {
+  rotate?: number;
   wrappedJSObject?: PdfPageLike;
   view?: number[];
-  getViewport(params: { scale: number }): {
+  getViewport(params: { scale: number; rotation?: number }): {
     width: number;
     height: number;
     viewBox?: number[];
@@ -40,6 +41,7 @@ export interface PdfPageLike {
 export interface PdfPageViewLike {
   div?: HTMLElement;
   viewport?: {
+    rotation?: number;
     width: number;
     height: number;
     viewBox?: number[];
@@ -108,6 +110,11 @@ export interface ZoteroGlobal {
   getMainWindow(): Window | undefined;
   getTempDirectory(): { path: string };
   launchFile(path: string): void;
+  launchURL?(url: string): void;
+  Notifier?: {
+    registerObserver(observer: { notify(event: string, type: string, ids: (string | number)[]): void }, types: string[], name: string): string;
+    unregisterObserver(id: string): void;
+  };
   DataDirectory?: {
     dir?: string;
   };
@@ -237,7 +244,7 @@ declare global {
     prefs?: { savePrefFile(file: null): void };
   };
   const IOUtils: {
-    read(path: string): Promise<Uint8Array>;
+    read(path: string, options?: { maxBytes?: number }): Promise<Uint8Array>;
     readUTF8(path: string): Promise<string>;
     write(path: string, data: Uint8Array): Promise<number>;
     writeUTF8(path: string, data: string, options?: { tmpPath?: string }): Promise<number>;

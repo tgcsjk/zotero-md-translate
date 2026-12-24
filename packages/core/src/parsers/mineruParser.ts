@@ -1,3 +1,4 @@
+import { redactDiagnostic } from '../diagnostics.js';
 import { strFromU8, unzipSync } from 'fflate';
 import type { BBox, BlockType, HttpFetch, ParsePdfInput, PdfParser, SourceBlock } from '../types.js';
 
@@ -89,10 +90,10 @@ export function mineruContentListToBlocks(items: MinerUContentItem[]): SourceBlo
   for (const item of items) {
     const rawType = (item.type ?? 'text').toLowerCase();
     const role = contentRole(rawType) ?? (typeof item.sub_type === 'string' ? contentRole(item.sub_type) : undefined);
-    const page = typeof item.page_idx === 'number' && Number.isFinite(item.page_idx)
-      ? Math.max(0, Math.floor(item.page_idx))
-      : 0;
-    const bbox = normalizeBBox(item.bbox);
+    const knownPage = Number.isSafeInteger(item.page_idx) && item.page_idx! >= 0;
+    const page = knownPage ? item.page_idx! : 0;
+    // A fallback page is not evidence that an unknown box sits on the first page.
+    const bbox = knownPage ? normalizeBBox(item.bbox) : undefined;
 
     let type: BlockType = 'text';
     let src = '';
@@ -307,7 +308,7 @@ export class MinerUCloudParser implements PdfParser {
       const response = await this.fetchImpl(url, { method: 'GET', signal });
       status = response.status;
       if (!response.ok) {
-        throw new Error(`MinerU ZIP download failed (${status}): ${response.statusText}`);
+        throw new Error(redactDiagnostic(`MinerU ZIP download failed (${status}): ${response.statusText}`, [this.apiToken]));
       }
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
@@ -348,11 +349,11 @@ export class MinerUCloudParser implements PdfParser {
     });
     if (!createRes.ok) {
       const detail = await createRes.text().catch(() => '');
-      throw new Error(`MinerU create upload URL failed (${createRes.status}) [POST ${createUrl}]: ${detail || createRes.statusText}`);
+      throw new Error(redactDiagnostic(`MinerU create upload URL failed (${createRes.status}) [POST ${createUrl}]: ${detail || createRes.statusText}`, [this.apiToken]));
     }
     const createJson = (await createRes.json()) as MinerUFileUrlsResponse;
     if (createJson.code !== 0 || !createJson.data?.batch_id || !createJson.data.file_urls?.[0]) {
-      throw new Error(`MinerU API error (code=${createJson.code}): ${createJson.msg ?? 'missing batch_id/file_urls'}`);
+      throw new Error(redactDiagnostic(`MinerU API error (code=${createJson.code}): ${createJson.msg ?? 'missing batch_id/file_urls'}`, [this.apiToken]));
     }
     const batchId = createJson.data.batch_id;
     const uploadUrl = createJson.data.file_urls[0];
@@ -369,7 +370,7 @@ export class MinerUCloudParser implements PdfParser {
     });
     if (!uploadRes.ok) {
       const detail = await uploadRes.text().catch(() => '');
-      throw new Error(`MinerU PDF upload failed (${uploadRes.status}): ${detail || uploadRes.statusText}`);
+      throw new Error(redactDiagnostic(`MinerU PDF upload failed (${uploadRes.status}): ${detail || uploadRes.statusText}`, [this.apiToken]));
     }
 
     // Step 3: Poll extraction status until done
@@ -386,11 +387,11 @@ export class MinerUCloudParser implements PdfParser {
       });
       if (!pollRes.ok) {
         const detail = await pollRes.text().catch(() => '');
-        throw new Error(`MinerU poll failed (${pollRes.status}) [GET ${pollUrl}]: ${detail || pollRes.statusText}`);
+        throw new Error(redactDiagnostic(`MinerU poll failed (${pollRes.status}) [GET ${pollUrl}]: ${detail || pollRes.statusText}`, [this.apiToken]));
       }
       const pollJson = (await pollRes.json()) as MinerUExtractResultsResponse;
       if (pollJson.code !== 0) {
-        throw new Error(`MinerU poll API error (code=${pollJson.code}): ${pollJson.msg ?? 'unknown'}`);
+        throw new Error(redactDiagnostic(`MinerU poll API error (code=${pollJson.code}): ${pollJson.msg ?? 'unknown'}`, [this.apiToken]));
       }
       const item = pollJson.data?.extract_result?.[0];
       if (!item) {
@@ -406,7 +407,7 @@ export class MinerUCloudParser implements PdfParser {
         break;
       }
       if (state === 'failed' || state === 'error') {
-        throw new Error(`MinerU parse failed: ${item.err_msg || state}`);
+        throw new Error(redactDiagnostic(`MinerU parse failed: ${item.err_msg || state}`, [this.apiToken]));
       }
 
       const progress = item.extract_progress;
@@ -425,7 +426,7 @@ export class MinerUCloudParser implements PdfParser {
     }
 
     if (!zipUrl) {
-      throw new Error(`MinerU parsing timed out after ${this.timeoutMs}ms.`);
+      throw new Error(redactDiagnostic(`MinerU parsing timed out after ${this.timeoutMs}ms.`, [this.apiToken]));
     }
 
     // Step 4: Download result ZIP and extract content_list.json (or fallback *.md)
@@ -447,14 +448,28 @@ export class MinerUCloudParser implements PdfParser {
       const jsonText = strFromU8(entries[contentListKey]);
       const items = JSON.parse(jsonText) as MinerUContentItem[];
       const blocks = mineruContentListToBlocks(items);
-      if (blocks.length > 0) return blocks;
+      if (blocks.length > 0) {
+        const indexed = items.filter(i => Number.isSafeInteger(i.page_idx) && i.page_idx! >= 0);
+        if (indexed.length !== items.length) {
+          onProgress?.({stage:'parsing', message:'MinerU 部分内容缺少有效物理页码，无法确认其精确位置。'});
+        }
+        const pages = new Set(blocks.map(b => b.page));
+        const empty = [...new Set(indexed.map(i => i.page_idx!))].filter(page => !pages.has(page));
+        if (empty.length && indexed.length === items.length) {
+          onProgress?.({stage:'parsing', message:`MinerU 第 ${empty.map(p => p + 1).join('、')} 页未提取到可用文本，可能只有图片或空白。`});
+        }
+        return blocks;
+      }
     }
 
     const mdKey = entryNames.find((n) => /\.md$/i.test(n));
     if (mdKey) {
       const mdText = strFromU8(entries[mdKey]);
       const blocks = markdownToSourceBlocks(mdText);
-      if (blocks.length > 0) return blocks;
+      if (blocks.length > 0) {
+        onProgress?.({stage:'parsing', message:'MinerU 仅提供 Markdown，原始物理页码及段落坐标未知。'});
+        return blocks;
+      }
     }
 
     throw new Error('MinerU 结果包中未找到可用的 content_list.json 或 Markdown 文件。');

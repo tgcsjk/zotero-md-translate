@@ -112,7 +112,8 @@ export function getReaderPageViewBox(
     const vb = validViewBox(pageView?.viewport?.viewBox) ?? validViewBox(pageView?.pdfPage?.view);
     if (vb) return vb;
     if (pageView?.viewport && pageView.viewport.width > 0 && pageView.viewport.height > 0) {
-      return [0, 0, pageView.viewport.width, pageView.viewport.height];
+        const { width, height, rotation } = pageView.viewport;
+        return rotation && Math.abs(rotation) % 180 === 90 ? [0, 0, height, width] : [0, 0, width, height];
     }
   } catch {
     // ignore cross-frame/unready view errors
@@ -204,7 +205,7 @@ export class PdfLocator {
       const rawPage = await pdfDoc.getPage(pageIndex + 1);
       const page = rawPage.wrappedJSObject ?? rawPage;
       const box = validViewBox(page.view);
-      const viewport = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: 1, rotation: 0 });
       const viewBox: [number, number, number, number] =
         box ?? [0, 0, viewport.width > 0 ? viewport.width : 612, viewport.height > 0 ? viewport.height : 792];
       const pageW = viewBox[2] - viewBox[0];
@@ -265,7 +266,7 @@ export class PdfLocator {
     bbox: BBox,
     pageView: PdfPageViewLike,
     fallbackViewBox: [number, number, number, number] | null
-  ): {
+  ): null | {
     pctLeft: number;
     pctTop: number;
     pctWidth: number;
@@ -282,12 +283,18 @@ export class PdfLocator {
     const divW = (rect?.width && rect.width > 0 ? rect.width : div.clientWidth) || 1;
     const divH = (rect?.height && rect.height > 0 ? rect.height : div.clientHeight) || 1;
 
-    let pctLeft = bbox[0] / 10;
-    let pctTop = bbox[1] / 10;
-    let pctWidth = Math.max(2, (bbox[2] - bbox[0]) / 10);
-    let pctHeight = Math.max(1.2, (bbox[3] - bbox[1]) / 10);
-
     const vp = pageView.viewport;
+    // Stored boxes are unrotated crop-box coordinates. Prefer PDF.js below.
+    const rotation = ((vp?.rotation ?? pageView.pdfPage?.rotate ?? 0) % 360 + 360) % 360;
+    const [l, t, r, b] = bbox;
+    const fallback = rotation === 90 ? [1000 - b, l, 1000 - t, r]
+      : rotation === 180 ? [1000 - r, 1000 - b, 1000 - l, 1000 - t]
+      : rotation === 270 ? [t, 1000 - r, b, 1000 - l] : bbox;
+    if (rotation % 90 || !fallback.every(Number.isFinite) || r <= l || b <= t) return null;
+    let pctLeft = fallback[0] / 10;
+    let pctTop = fallback[1] / 10;
+    let pctWidth = Math.max(2, (fallback[2] - fallback[0]) / 10);
+    let pctHeight = Math.max(1.2, (fallback[3] - fallback[1]) / 10);
     const vb = validViewBox(vp?.viewBox) ?? validViewBox(pageView.pdfPage?.view) ?? fallbackViewBox;
     if (vp && vb && typeof vp.convertToViewportRectangle === 'function') {
       try {
@@ -297,14 +304,14 @@ export class PdfLocator {
         const x1 = Math.max(vpRect[0], vpRect[2]);
         const y0 = Math.min(vpRect[1], vpRect[3]);
         const y1 = Math.max(vpRect[1], vpRect[3]);
-        if (vp.width > 0 && vp.height > 0 && Number.isFinite(x0) && Number.isFinite(y0)) {
+        if (vp.width > 0 && vp.height > 0 && [x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
           pctLeft = Math.max(0, Math.min(98, (x0 / vp.width) * 100));
           pctTop = Math.max(0, Math.min(98, (y0 / vp.height) * 100));
           pctWidth = Math.max(2, Math.min(100 - pctLeft, ((x1 - x0) / vp.width) * 100));
           pctHeight = Math.max(1.2, Math.min(100 - pctTop, ((y1 - y0) / vp.height) * 100));
         }
       } catch {
-        // fall back to percentage norm1000 directly
+        // Use the rotation-aware normalized fallback.
       }
     }
 
@@ -513,7 +520,8 @@ export class PdfLocator {
 
     const pdfViewer = ctx?.pdfViewer;
     if (!pdfViewer || !pdfViewer.container || typeof pdfViewer.getPageView !== 'function') {
-      const vb = fallbackViewBox ?? getReaderPageViewBox(reader, targetPage) ?? [0, 0, 612, 792];
+      const vb = fallbackViewBox ?? getReaderPageViewBox(reader, targetPage);
+      if (!vb) { navigateToPage(); return { tier: 4, page: targetPage }; }
       navigateToPage(norm1000ToPdfRect(resolvedBBox, vb));
       return { tier, page: targetPage, bbox: resolvedBBox };
     }
@@ -525,12 +533,14 @@ export class PdfLocator {
     }
 
     if (!pageView?.div) {
-      const vb = fallbackViewBox ?? getReaderPageViewBox(reader, targetPage) ?? [0, 0, 612, 792];
+      const vb = fallbackViewBox ?? getReaderPageViewBox(reader, targetPage);
+      if (!vb) return { tier: 4, page: targetPage };
       navigateToPage(norm1000ToPdfRect(resolvedBBox, vb));
       return { tier, page: targetPage, bbox: resolvedBBox };
     }
 
     const box = this.computePercentAndPixelBox(resolvedBBox, pageView, fallbackViewBox);
+    if (!box) return { tier: 4, page: targetPage };
     this.scrollContainerToBox(pdfViewer.container, pageView.div, box);
     this.showTemporaryHighlight(tabID, pageView.div, box);
 

@@ -1,4 +1,5 @@
 import {
+  redactDiagnostic,
   inferProviderFromBaseUrl,
   isLlmProviderId,
   isReasoningEffort,
@@ -151,7 +152,7 @@ export function setPref(key: string, value: unknown): void {
       // Non-fatal: prefs are still updated in memory and flushed on exit
     }
   } catch (err) {
-    Zotero.logError(err);
+    Zotero.logError(new Error('无法保存插件设置，请检查 Zotero 权限。'));
   }
 }
 
@@ -163,6 +164,13 @@ export function saveProviderProfiles(profiles: LlmProviderProfileMap): void {
   setPref('llmProviderProfiles', serializeProviderProfiles(profiles));
 }
 
+export function safeDiagnostic(value: unknown): string {
+  return redactDiagnostic(value, [
+    getPref<string>('llmApiKey', ''), getPref<string>('mineruApiToken', ''), getPref<string>('localApiToken', ''),
+    ...Object.values(getProviderProfiles()).map(p => p?.apiKey),
+  ]);
+}
+
 export function getPluginConfig(): PluginConfig {
   const rawRatio = Number(getPref<string | number>('splitRatio', PREF_DEFAULTS.splitRatio));
   const splitRatio = Number.isFinite(rawRatio) ? Math.min(0.75, Math.max(0.22, rawRatio)) : 0.46;
@@ -170,7 +178,7 @@ export function getPluginConfig(): PluginConfig {
   const downloadMode = getPref<string>('mineruDownloadMode', PREF_DEFAULTS.mineruDownloadMode);
   const rawTargetLang = String(getPref<string>('targetLang', PREF_DEFAULTS.targetLang)).trim();
   const targetLang = !rawTargetLang || rawTargetLang.toLowerCase() === 'zh-cn' ? '简体中文' : rawTargetLang;
-  const llmBaseUrl = String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim() || PREF_DEFAULTS.llmBaseUrl;
+  const llmBaseUrl = String(getPref<string>('llmBaseUrl', PREF_DEFAULTS.llmBaseUrl)).trim();
   const rawLlmProvider = getPref<string>('llmProvider', PREF_DEFAULTS.llmProvider);
   const llmProvider = resolveEffectiveProvider(rawLlmProvider, llmBaseUrl);
   const rawReasoning = getPref<string>('reasoningEffort', PREF_DEFAULTS.reasoningEffort);
@@ -179,7 +187,7 @@ export function getPluginConfig(): PluginConfig {
 
   return {
     parserProvider: provider === 'pdfjs' ? 'pdfjs' : 'mineru',
-    mineruBaseUrl: String(getPref<string>('mineruBaseUrl', PREF_DEFAULTS.mineruBaseUrl)).trim() || PREF_DEFAULTS.mineruBaseUrl,
+    mineruBaseUrl: String(getPref<string>('mineruBaseUrl', PREF_DEFAULTS.mineruBaseUrl)).trim(),
     mineruApiToken: String(getPref<string>('mineruApiToken', PREF_DEFAULTS.mineruApiToken)).trim(),
     mineruModelVersion: String(getPref<string>('mineruModelVersion', PREF_DEFAULTS.mineruModelVersion)).trim() || PREF_DEFAULTS.mineruModelVersion,
     mineruDownloadMode: downloadMode === 'auto' || downloadMode === 'zotero' ? downloadMode : 'ask',

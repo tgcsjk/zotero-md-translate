@@ -688,9 +688,9 @@ function serializeNode(node: Node, mode: 'markdown' | 'plain', listDepth = 0): s
     if (mode === 'markdown' && href) return `[${inner || href}](${href})`;
     return inner || href;
   }
-  if (tag === 'img') {
-    const alt = node.getAttribute?.('alt') || '';
-    const src = node.getAttribute?.('src') || '';
+  if (tag === 'img' || ((tag === 'button' || tag === 'span') && node.getAttribute?.('data-zmt-image'))) {
+    const alt = node.getAttribute?.('alt') || node.getAttribute?.('data-alt') || '';
+    const src = node.getAttribute?.('src') || node.getAttribute?.('data-zmt-image') || '';
     if (mode === 'markdown') return `![${alt}](${src})`;
     return alt;
   }

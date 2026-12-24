@@ -207,10 +207,24 @@ function orderColumns(lines: TextLine[], pageWidth: number, pageHeight: number):
   const rightTop = rightBody.find(l => l.x0 < pageWidth * 0.58) ?? rightBody[0];
   const firstColTop = Math.max(leftTop.yTop, rightTop.yTop);
   const front = (l: TextLine) => l.yTop > firstColTop + l.height * 0.5;
-  const body = (l: TextLine) => !front(l);
-  return [lines.filter(front), leftOnly.filter(body), rightOnly.filter(body), spanning.filter(body)]
-    .map(bucket => bucket.sort((a, b) => b.yTop - a.yTop))
-    .filter(bucket => bucket.length);
+  const buckets: TextLine[][] = [lines.filter(front)];
+  const full = new Set(spanning);
+  const left = new Set(leftOnly);
+  let band: TextLine[][] = [[], []];
+  let wide: TextLine[] = [];
+  // Flush both columns above a spanning heading before reading the next band.
+  for (const line of [...lines].sort((a, b) => b.yTop - a.yTop)) {
+    if (front(line)) continue;
+    if (full.has(line)) {
+      if (!wide.length) { buckets.push(...band); band = [[], []]; }
+      wide.push(line);
+    } else {
+      if (wide.length) { buckets.push(wide); wide = []; }
+      band[left.has(line) ? 0 : 1].push(line);
+    }
+  }
+  buckets.push(...band, wide);
+  return buckets.filter(bucket => bucket.length).map(bucket => bucket.sort((a, b) => b.yTop - a.yTop));
 }
 
 function mergeParagraphText(lines: TextLine[]): string {

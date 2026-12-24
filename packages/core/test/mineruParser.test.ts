@@ -36,6 +36,34 @@ function makeResponse(status: number, body: unknown, isBinary = false): HttpResp
 }
 
 describe('MinerUCloudParser', () => {
+  it.each(['first','image','unknown','markdown'])('distinguishes MinerU page evidence (%s)',async scenario=>{
+    const list = [
+      {type:'text',text:'First text.',page_idx:scenario==='unknown'?undefined:0,bbox:[30,50,80,100]},
+      ...(scenario==='image' ? [{type:'image',page_idx:1},{type:'text',page_idx:2,text:'Last text.'}]:[]),
+    ];
+    const archive=zipSync(scenario==='markdown'?{'full.md':strToU8('# Title\n\nBody')}
+      :{'content_list.json':strToU8(JSON.stringify(list))});
+    const fetchImpl = vi.fn<HttpFetch>()
+      .mockResolvedValueOnce(makeResponse(200,{code:0,data:{batch_id:'abc',file_urls:['https://oss.example.org/upload']}}))
+      .mockResolvedValueOnce(makeResponse(200,''))
+      .mockResolvedValueOnce(makeResponse(200,{code:0,data:{extract_result:[{state:'done',full_zip_url:'https://cdn.example.org/zip'}]}}))
+      .mockResolvedValueOnce(makeResponse(200,archive,true));
+    const log:string[]=[];
+    const parser=new MinerUCloudParser({apiToken:'test-token',fetchImpl,sleepImpl:async()=>{}});
+    const blocks=await parser.parse({pdfBytes:new Uint8Array([1]),fileName:'test.pdf',onProgress:e=>log.push(e.message)});
+    if (scenario==='first') expect(log.join('')).not.toMatch(/缺少有效物理页码|未提取到可用文本/);
+    if (scenario==='image') {
+      expect(blocks.map(b=>b.page)).toEqual([0,2]);
+      expect(log.join('')).toContain('第 2 页未提取');
+    }
+    if(scenario==='unknown'){
+      expect(log.join('')).toContain('缺少有效物理页码');
+      expect(blocks[0].bbox).toBeUndefined();
+    }
+    if(scenario==='markdown') expect(log.join('')).toContain('段落坐标未知');
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+  });
+
   it.each([403, 404, 429, 502, 200])('handles a failed ZIP response (%i) without re-uploading', async (status) => {
     const resultUrl = 'https://cdn.example.org/result.zip';
     const fetchImpl = vi.fn<HttpFetch>()
