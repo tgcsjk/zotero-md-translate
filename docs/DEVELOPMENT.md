@@ -1,6 +1,6 @@
 # Zotero MD Translate 开发与回归指南
 
-[项目首页](../README.md) · [用户指南](USER_GUIDE.md) · [接口与文件格式](../AGENT_PROTOCOL.md) · [版本记录](../CHANGELOG.md)
+[项目首页](../README.md) · [用户指南](USER_GUIDE.md) · [接口与文件格式](../AGENT_PROTOCOL.md) · [版本记录](https://github.com/tgcsjk/zotero-md-translate/releases)
 
 ## 🛠️ 构建工作区
 

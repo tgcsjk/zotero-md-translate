@@ -13,3 +13,5 @@ coverage/
 packages/zotero-plugin/src/generatedStyles.ts
 promo-video/
 PROJECT_HANDOFF.md
+/CHANGELOG.md
+/TODO*.md
