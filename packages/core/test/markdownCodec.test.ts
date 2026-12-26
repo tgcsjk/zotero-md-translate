@@ -101,6 +101,47 @@ describe('markdownCodec', () => {
     expect(parsed.blocks[3].translated).toBe('Paragraph two.');
   });
 
+  it('recognizes HTML tables without an index, preserving blank rows, anchored captions and physical page hints', () => {
+    const table = '<TABLE class="data">\n<tr><th colspan="2">值</th></tr>\n\n' +
+      '<tr><td>$a < b$</td><td></td></tr>\n</TABLE>';
+    const parsed = parseZmtMarkdown('开头\n\n' + table + '\n\n末尾');
+    expect(parsed.blocks.map(b => b.type)).toEqual(['text', 'table', 'text']);
+    expect(parsed.blocks[1].translated).toBe(table);
+    const captioned = '表 II. 条件\n\n' + table + '\n\n说明';
+    const withAnchors = parseZmtMarkdown('<!-- zt:tab p=9 -->\n' + captioned + '\n\n<!-- zt:next p=10 -->\n后文');
+    expect(withAnchors.blocks[0]).toMatchObject({ id: 'tab', type: 'table', page: 8, translated: captioned });
+    expect(withAnchors.meta.blocks[0]).toMatchObject({ id: 'tab', type: 'table', page: 8 });
+    expect(withAnchors.blocks[1]).toMatchObject({ id: 'next', type: 'text', page: 9 });
+  });
+
+  it('does not mistake code samples or a broken opening tag for an HTML table', () => {
+    const table = '<table><tr><td>text</td></tr></table>';
+    const md = ['~~~html\n' + table + '\n~~~', '`' + table + '`', '<table>', '后文', '| A |\n|---|\n| B |'];
+    expect(parseZmtMarkdown(md.join('\n\n')).blocks.map(b => b.type)).toEqual(['code', 'text', 'text', 'text', 'table']);
+  });
+
+  it('uses the same grammar for adjacent tables and rejects unbalanced rows or embedded code examples', () => {
+    const table = '<table><tr><td>值</td></tr></table>';
+    expect(parseZmtMarkdown(table + table).blocks[0].type).toBe('table');
+    const incomplete = '<table><tr><td>未闭合</table>';
+    expect(parseZmtMarkdown(incomplete + '\n\n正文').blocks.map(b => b.type)).toEqual(['text', 'text']);
+    const example = '<!-- zt:eg p=2 -->\n示例\n\n~~~html\n' + table + '\n~~~\n\n正文';
+    expect(parseZmtMarkdown(example).blocks[0]).toMatchObject({ type: 'text', page: 1 });
+  });
+
+  it('updates indexed table translations without changing anchors, coordinates or trailing metadata', () => {
+    const table = '<table><tr><td rowspan="3">$x$</td></tr></table>';
+    const body = '表 I\n\n' + table;
+    const md = serializeZmtMarkdown({ sourceFile: 'tables.pdf' }, [
+      { id: 'tab', type: 'table', page: 3, bbox: [20, 130, 790, 880], src: table, translated: body },
+    ]);
+    const edited = replaceBlockInZmtMarkdown(md, 'tab', { id: 'tab', type: 'table', translated: body.replace('$x$', '$y$') });
+    expect(edited).toBe(md.replace('$x$', '$y$'));
+    expect(parseZmtMarkdown(edited!).blocks[0]).toMatchObject({
+      id: 'tab', type: 'table', page: 3, bbox: [20, 130, 790, 880], src: table, translated: body.replace('$x$', '$y$'),
+    });
+  });
+
   it('replaces a single anchored block while keeping other blocks and metadata byte-for-byte intact', () => {
     const original = serializeZmtMarkdown(
       { sourceFile: 'paper.pdf', parser: 'mineru-cloud-v4' },

@@ -25,6 +25,9 @@ git diff --check
 | `pnpm run build:cli` | `packages/cli/dist/zmt.mjs` |
 | `pnpm run typecheck` | 检查三个包的 TypeScript 类型 |
 | `pnpm test` | Vitest 全仓回归。CLI 测试需要本机回环连接 |
+| `pnpm run test:docs` | 单独运行已纳入全仓测试的文档检查、真实 CLI 组装和 Core 回读 |
+| `pnpm run check:xpi` | 用 Python 3.10+ 和 Node.js 检查安装包与脚本，不启动 Zotero |
+| `pnpm run test:host` | 显式启动无界面 Zotero 做独立联测，包含安装包检查，不属于普通测试 |
 
 插件打包脚本会重建 `build/addon` 并写入同版本的 XPI。保留待回退的原始文件和哈希。Git 默认忽略 `build/`、`dist/`、`*.xpi`、生成的 `generatedStyles.ts` 及本机交接文件。发布时另行提供安装包。
 
@@ -36,6 +39,8 @@ git diff --check
 | [阅读器控制器](../packages/zotero-plugin/src/readerController.ts) | 开关、任务、文档版本、选区跟随、重译、修复、撤销和跨窗口同步 |
 | [分屏管理](../packages/zotero-plugin/src/splitPanelManager.ts) | 每个阅读器会话一份视图和拖动状态，独立窗口拥有自己的身份 |
 | [面板](../packages/zotero-plugin/src/markdownPanelView.ts)、[样式](../packages/zotero-plugin/addon/content/panel.css) | Shadow DOM、Markdown、KaTeX、正文范围、菜单、位置读取与恢复。修改 CSS 后重新构建以更新内联样式 |
+| [表格结构](../packages/core/src/format/htmlTable.ts)、[表格渲染](../packages/zotero-plugin/src/safeHtmlTable.ts) | 共享结构识别与单元格源码范围。面板重建受限表格，单元格使用原有内联规则。表注和表内公式在同一段中连续编号 |
+| [图内标注筛选](../packages/core/src/translator/figureNoise.ts) | 根据图注、相邻子图标记与坐标识别碎片。检查无坐标、枚举列表、跨栏图表、图注续段与重复整理的结果 |
 | [阅读导航](../packages/zotero-plugin/src/readingNavigation.ts) | 搜索、错误序号、按钮、键盘、预览及一次性返回起点。只读 DOM，不引用网络、模型、剪贴板或文件模块 |
 | [复制](../packages/zotero-plugin/src/selectionCopy.ts)、[剪贴板](../packages/zotero-plugin/src/clipboard.ts) | 选区边界、公式和 Markdown 序列化，显式命令后才写入 |
 | [原文恢复](../packages/zotero-plugin/src/sourceLookup.ts)、[PDF 定位](../packages/zotero-plugin/src/pdfLocator.ts) | 长段校验、页码和坐标、文本层匹配及回退 |
@@ -54,6 +59,7 @@ git diff --check
 3. **跳转之前只记一次起点。** `capture()` 读取首个可见段的 ID、相对偏移和滚动值。无命中及后台更新不建立记录。返回时先收起按钮，再按最终布局恢复，锚点消失时限制在当前滚动区间。
 4. **隔离读稿和预览。** `beginPreview` 在第一次进入预览时保存正式导航，连续帧不能覆盖。`endPreview` 恢复正式起点。预览中的显式跳转可改变导航游标，临时页面位置不能用作正式稿的返回起点。换文件走 `reset`，销毁走 `destroy`。
 5. **区分不同位置。** PDF 物理页、印刷页码、译文段 ID 和搜索序号不能互换。公式按外层包装节点及公式序号定位，不按公式字符串去重。
+6. **核对文稿身份。** 显示文稿时同步更新标题与状态标签，提示中只写文件名和可用的附件 Key。跨窗口刷新同时核对 PDF 身份和译文路径。切换条目、关闭面板或新导入后，之前的读取结果不得覆盖当前内容。
 
 ## 💾 写入与兼容约定
 
@@ -75,9 +81,27 @@ pnpm exec vitest run packages/core/test/release034.test.ts packages/core/test/la
 
 这些是定位问题用的子集，发布前要运行全套。CLI 的回环模拟服务器需能被子进程访问。若遇 `fetch failed`，先核对监听地址、端口和执行环境，保留原断言。
 
+### 文档回归
+
+在完整构建后运行 `pnpm run test:docs`。[协议往返测试](../packages/cli/test/protocolExample.test.ts) 读取协议里的结构化 JSON，在临时目录执行 `assemble`，核对两个 ID、物理页、坐标、原文、公式和 `p=2`。不传 `--push`。[文档检查](../packages/zotero-plugin/test/documentation.test.ts) 覆盖首页、协议和 `docs/` 的相对路径、图片、围栏、JSON、当前版本、XPI 示例和示例表格。含「归档」「历史版本」「实测基线」的章节仍检查路径与语法，跳过旧版本号。
+
 ### 在独立 Zotero 实例验证
 
 使用全新测试配置和独立空库，只加载当前交付 XPI 和经过检查的测试辅助插件。测试接收器拦截剪贴板和外部链接，服务绑定本机回环，模型使用固定响应。辅助插件不可装入日常配置。仓库中的 `pnpm test` 不会自动启动 Zotero。
+
+[独立入口](../tools/host/run.py) 使用 Python 3.10+ 标准库和 Node.js。Windows 默认查找 Program Files 下的 Zotero，也可以通过 `ZOTERO_EXE` 或 `--zotero` 指定程序。完整构建一次后，用同一份 XPI 执行以下命令。
+
+```powershell
+$xpi = 'packages/zotero-plugin/dist/zotero-md-translate-0.3.7.xpi'
+$sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $xpi).Hash
+pnpm run check:xpi --sha256 $sha
+pnpm run test:host --sha256 $sha --timeout 240
+```
+
+- [包检查](../tools/host/verify.py) 核对允许的路径、文件属性、CRC、构建目录、版本和插件 ID。指定 `--sha256` 会先核对预期值。宿主启动前还会核对临时配置中的副本，退出后再次核对两份文件。
+- 入口为每次运行新建 profile、data 和 temp，生成一页合成 PDF，启动[本机模拟服务](../tools/host/mock.py)并分配临时端口。仅向本次配置写入[测试辅助插件](../tools/host/bootstrap.js)。辅助插件只在预定的配置和数据目录运行。独立实例以 `-no-remote -headless -offline` 启动，关闭 Zotero 本地 HTTP 服务，直接调用实例内端点。
+- 命令输出 `build/zmt-check-*.json` 的具体文件名。核对顶层 `ok`，宿主测试还应核对 `host.ok`、`host.installed` 和 `sha256`。失败时查看 `stage`、已通过步骤以及可用的辅助脚本行号。超时只终止本次启动的实例。报告不保存原始异常、文献内容或命令输出，临时配置和测试库在退出后清理。
+- 真实输入法、系统剪贴板和外部服务不在此入口的覆盖范围内。换用其他 Zotero 大版本时应核对内部接口和键盘测试能力。
 
 | 场景 | 验收条件 |
 |---|---|
@@ -87,6 +111,13 @@ pnpm exec vitest run packages/core/test/release034.test.ts packages/core/test/la
 | 文件与 Agent | 主文与附件不串稿，重复操作被拦截，冲突停止，提示词复用，未完成稿不自动接收，正式替换后旧撤销失效 |
 | 请求和资源 | SSE 分片、流内错误、非流式、取消、超时、422 降级、429 限流。外部图初次打开、刷新、悬停和点击的新增请求为 0、0、0、1 |
 | 生命周期 | 面板与 PDF 标签分别开关 30 次。菜单和按钮不重复，聚焦监听有效且不重复，关闭后无残留调用，独立窗口状态回收 |
+
+### v0.3.7 实测基线
+
+- 36 个测试文件共 327 项通过。Windows 版 Zotero 10.0.11 独立配置完成 52 项联测。使用同一份 XPI 核对安装前后的哈希。
+- 联测使用同一条目下的主文和补充 PDF、独立 PDF 和只读候选稿。覆盖 HTML 表格在 286 像素窄栏的滚动、合并单元格与搜索、双格式复制、定位参数、表内公式修复、局部重译与撤销。异段外部编辑保留，目标冲突时整组停写。
+- 图注测试覆盖解析框仅含单幅子图、单个编号邻近多条公式、长公式跨栏和关闭筛选。独立宿主验证翻译预览与最终结果，检查正文公式和图注坐标。另用一篇双栏论文的解析缓存离线核对翻译请求、预览、保存和 Agent 导出。
+- 同名附件选择、改名和快速切换使用模拟宿主服务验证。跨平台、真实输入法、同步盘写入竞争及长期内存表现仍待验证。
 
 ### v0.3.6 实测基线
 
@@ -105,7 +136,7 @@ node --check packages/zotero-plugin/build/addon/prefs.js
 node --check packages/zotero-plugin/build/addon/content/scripts/main.js
 node --check packages/zotero-plugin/build/addon/content/scripts/prefsPane.js
 node --check packages/cli/dist/zmt.mjs
-Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-md-translate-0.3.6.xpi
+Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-md-translate-0.3.7.xpi
 ```
 
 3. 核对 [构建脚本](../packages/zotero-plugin/scripts/build.mjs) 的输出。XPI 根目录应有 `manifest.json`、`bootstrap.js` 和 `prefs.js`，检查 ZIP 的 CRC、路径、权限、XML、PNG、20 个本地 WOFF2 字体及目录逐文件一致性。

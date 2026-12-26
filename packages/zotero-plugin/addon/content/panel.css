@@ -967,25 +967,44 @@
   color: var(--zmt-muted);
 }
 
+.zmt-table-scroll {
+  max-width: 100%;
+  margin: 0.5em 0;
+  overflow-x: auto;
+}
+
 .zmt-block table {
   border-collapse: collapse;
   width: 100%;
-  margin: 0.5em 0;
   font-size: 12.5px;
-  display: block;
-  overflow-x: auto;
+  line-height: 1.5;
+  word-break: normal;
+  color: var(--zmt-text);
+}
+
+.zmt-block caption {
+  padding: 0.4em;
+  font-weight: 600;
+  text-align: left;
 }
 
 .zmt-block th,
 .zmt-block td {
+  min-width: 3em;
   border: 1px solid var(--zmt-border);
   padding: 5px 8px;
   text-align: left;
+  vertical-align: middle;
 }
 
-.zmt-block th {
+.zmt-block th,
+.zmt-block thead td {
   background: var(--zmt-code-bg);
   font-weight: 600;
+}
+
+.zmt-table-scroll .zmt-math-inline {
+  white-space: nowrap;
 }
 
 .zmt-math-block {

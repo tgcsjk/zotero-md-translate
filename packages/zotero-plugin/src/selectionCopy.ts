@@ -1,6 +1,8 @@
 // Selection extraction and dual-format (plain text + Markdown/LaTeX) serializer
 // for the right-side Markdown preview panel.
 
+import { tableSpan } from '@zmt/core';
+
 const LATEX_SYMBOLS: Record<string, string> = {
   // Lowercase Greek
   alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
@@ -738,18 +740,12 @@ function serializeNode(node: Node, mode: 'markdown' | 'plain', listDepth = 0): s
     return serializeListItem(node, mode, listDepth, isOrdered);
   }
 
-  if (tag === 'table') {
-    return serializeTable(node, mode);
+  if (tag === 'table' || tag === 'thead' || tag === 'tbody' || tag === 'tfoot') {
+    return serializeTable(Array.from(node.childNodes), mode);
   }
 
   if (tag === 'tr') {
-    const cells = Array.from(node.childNodes)
-      .filter((c) => isElement(c) && (tagNameOf(c) === 'th' || tagNameOf(c) === 'td'))
-      .map((c) => serializeNode(c, mode, listDepth).replace(/\s+/g, ' ').trim());
-    if (!cells.length) return '';
-    return mode === 'markdown'
-      ? `| ${cells.map(escapeTableCell).join(' | ')} |\n`
-      : `${cells.join('\t')}\n`;
+    return serializeTable(Array.from(node.childNodes), mode);
   }
 
   if (tag === 'th' || tag === 'td') {
@@ -804,61 +800,81 @@ function extractAlignToken(cell: Element): string {
   return '---';
 }
 
-function serializeTable(table: Element, mode: 'markdown' | 'plain'): string {
-  const rows: Array<{ cells: string[]; aligns: string[]; isHeader: boolean }> = [];
+function isTableCell(node: Node): node is HTMLElement {
+  return isElement(node) && (tagNameOf(node) === 'td' || tagNameOf(node) === 'th');
+}
 
-  const collectFrom = (container: Element, isHeader: boolean) => {
-    for (const child of Array.from(container.childNodes)) {
-      if (!isElement(child)) continue;
-      const t = tagNameOf(child);
-      if (t === 'thead') collectFrom(child, true);
-      else if (t === 'tbody' || t === 'tfoot') collectFrom(child, false);
-      else if (t === 'tr') {
-        const cellEls = Array.from(child.childNodes).filter(
-          (c): c is HTMLElement => isElement(c) && (tagNameOf(c) === 'th' || tagNameOf(c) === 'td')
-        );
-        if (!cellEls.length) continue;
-        rows.push({
-          cells: cellEls.map((c) => serializeNode(c, mode).replace(/\s+/g, ' ').trim()),
-          aligns: cellEls.map(extractAlignToken),
-          isHeader: isHeader || cellEls.every((c) => tagNameOf(c) === 'th'),
-        });
+interface TableRow {
+  cells: HTMLElement[];
+  group: Node | null;
+}
+
+// A merged cell contributes its text once, in the top-left position. Keep
+// placeholders for all covered positions in TSV and Markdown pipe tables.
+function expandTableRows(rows: TableRow[]): Array<Array<HTMLElement | null>> {
+  const grid: Array<Array<HTMLElement | null>> = [];
+  // As in markdown-it, bound the number of synthetic cells. For an extreme
+  // span, fall back to the physical cells rather than losing their text.
+  const widthLimit = (100000 + rows.reduce((n, row) => n + row.cells.length, 0)) / rows.length;
+  let width = 0;
+  const occupied: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row: Array<HTMLElement | null> = [];
+    if (rows[i].group !== rows[i - 1]?.group) occupied.length = 0;
+    for (const cell of rows[i].cells) {
+      while (occupied[row.length] > i) row.push(null);
+      const cols = tableSpan('colspan', cell.getAttribute('colspan'));
+      const height = tableSpan('rowspan', cell.getAttribute('rowspan'));
+      if (row.length + cols > widthLimit) return rows.map(r => r.cells);
+      for (let j = 0; j < cols; j++) {
+        occupied[row.length] = height ? i + height : rows.length;
+        row.push(j === 0 ? cell : null);
       }
     }
-  };
-
-  collectFrom(table, false);
-  if (!rows.length) return '';
-
-  if (mode === 'plain') {
-    return `\n\n${rows.map((r) => r.cells.join('\t')).join('\n')}\n\n`;
+    width = Math.max(width, row.length);
+    grid.push(row);
   }
+  for (const row of grid) while (row.length < width) row.push(null);
+  return grid;
+}
 
-  const colCount = Math.max(...rows.map((r) => r.cells.length));
-  const padRow = (cells: string[]) => {
-    const out = cells.map(escapeTableCell);
-    while (out.length < colCount) out.push('');
-    return `| ${out.join(' | ')} |`;
+function serializeTable(nodes: Node[], mode: 'markdown' | 'plain'): string {
+  const cells = nodes.filter(isTableCell);
+  const rows: TableRow[] = [];
+  let caption = '';
+  const collect = (parts: Node[]) => {
+    for (const child of parts) {
+      if (!isElement(child)) continue;
+      const tag = tagNameOf(child);
+      if (tag === 'caption') caption = serializeNode(child, mode).trim();
+      if (tag === 'tr') rows.push({ cells: Array.from(child.childNodes).filter(isTableCell), group: child.parentNode });
+      if (tag === 'thead' || tag === 'tbody' || tag === 'tfoot') collect(Array.from(child.childNodes));
+    }
   };
-  const sepRow = (() => {
-    const aligns = rows[0].aligns.slice();
-    while (aligns.length < colCount) aligns.push('---');
-    return `| ${aligns.join(' | ')} |`;
-  })();
+  if (cells.length) rows.push({ cells, group: null });
+  else collect(nodes);
+  if (!rows.length) return caption;
 
-  const lines: string[] = [padRow(rows[0].cells), sepRow];
-  for (let i = 1; i < rows.length; i++) {
-    lines.push(padRow(rows[i].cells));
+  const grid = expandTableRows(rows);
+  const lines = grid.map(row => {
+    const values = row.map(cell => cell ? serializeNode(cell, mode).replace(/\s+/g, ' ').trim() : '');
+    return mode === 'markdown' ? `| ${values.map(escapeTableCell).join(' | ')} |` : values.join('\t');
+  });
+  if (mode === 'markdown' && !cells.length) {
+    const align = grid[0].map(cell => cell ? extractAlignToken(cell) : '---');
+    lines.splice(1, 0, `| ${align.join(' | ')} |`);
   }
+  if (caption) lines.unshift(caption, '');
   return `\n\n${lines.join('\n')}\n\n`;
 }
 
 function normalizeOutput(text: string): string {
+  // A leading or trailing tab represents an empty table cell.
   return text
     .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
+    .replace(/ +\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
-    .trim();
+    .replace(/^[ \n]+|[ \n]+$/g, '');
 }
 
 /**
@@ -973,6 +989,13 @@ function serializePartialBlockWithContext(
   const endCell = findAncestor(range.endContainer, 'td', article) ?? findAncestor(range.endContainer, 'th', article);
   if (startCell && endCell && startCell === endCell) {
     return rawNodes.map((n) => serializeNode(n, mode, 0)).join('').replace(/\r?\n/g, ' ').trim();
+  }
+
+  // cloneContents omits the common ancestor, which may be a row, a row
+  // group, or the entire table when the selection crosses header and body.
+  const parts = rawNodes.filter(node => !isText(node) || node.textContent?.trim());
+  if (parts.length && parts.every(node => isElement(node) && /^(?:td|th|tr|thead|tbody|tfoot|caption)$/.test(tagNameOf(node)))) {
+    return normalizeOutput(serializeTable(parts, mode));
   }
 
   // Special case: selection clipped strictly inside a single `<li>`
@@ -1136,7 +1159,7 @@ export function extractSelectionFormats(
   }
 
   return {
-    plainText: plainParts.join('\n\n').trim(),
+    plainText: plainParts.join('\n\n'),
     markdown: mdParts.join('\n\n').trim(),
   };
 }

@@ -511,7 +511,7 @@ export class LocalServer {
               replaceExisting, expected, fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
             }));
             zmtDoc.markdown = saved.markdown;
-            await self.controller.notifyImported(target.pdfItem, zmtDoc, saved.filePath, body.openSplitView !== false);
+            await self.controller.notifyImported(target.pdfItem, zmtDoc, saved.filePath, body.openSplitView !== false, saved.attachment.key);
           } finally { release(); }
 
           return jsonResponse(200, {

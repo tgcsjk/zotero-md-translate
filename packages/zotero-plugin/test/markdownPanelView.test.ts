@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OpenAITranslator, type SourceBlock, type TranslatedBlock } from '@zmt/core';
+import {
+  OpenAITranslator, replaceMathSpanInBlock, scanMarkdownMathSpans,
+  type SourceBlock, type TranslatedBlock,
+} from '@zmt/core';
 import {
   detectTocBlockIndices,
   isCopyShortcutEvent,
@@ -105,6 +108,90 @@ describe('Zotero XHTML panel', () => {
     fetchImpl.mockResolvedValueOnce(new Response('Invalid API key', { status: 401 }));
     await expect(translate()).rejects.toThrow(/401/);
     expect(view.showPartialBlocks).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('safe scientific HTML tables', () => {
+  it('renders a caption, multiline multi-level headers, spans, empty cells and inline formatting', () => {
+    const html = renderMarkdownToHtml([
+      '表 1. **实验结果**',
+      '<TABLE border="1"><caption>样本<sup>1</sup></caption>',
+      '<thead><tr><th rowspan="2">材料</th><th COLSPAN=2>测量</th></tr>',
+      '<tr><th>温度</th><th>能量</th></tr></thead>',
+      '',
+      "<tbody><tr><td rowspan='2'>H<sub>2</sub>O<br/>[1]</td><td></td><td>$x^2$</td></tr>",
+      '<tr><td>5 &lt; 7</td><td>$a < b$</td></tr></tbody>',
+      '<tfoot><tr><td colspan="3">注释</td></tr></tfoot></TABLE>',
+      '表后正文',
+    ].join('\n'));
+    expect(html).toContain('<p>表 1. <strong>实验结果</strong></p>');
+    expect(html).toContain('<table>');
+    expect(html).toContain('<caption>样本<sup>1</sup></caption>');
+    expect(html).toContain('<th rowspan="2">材料</th>');
+    expect(html).toContain('<th colspan="2">测量</th>');
+    expect(html).toContain('<td rowspan="2">H<sub>2</sub>O<br>');
+    expect(html).toContain('<td></td>');
+    expect(html).toContain('5 &lt; 7');
+    expect(html).toContain('data-zmt-tex="a &lt; b"');
+    expect(html).toContain('<td colspan="3">注释</td>');
+    expect(html).toContain('<p>表后正文</p>');
+  });
+
+  it('keeps math repair indices in source order from caption through a wide table to the footnote', () => {
+    const rows = Array.from({ length: 25 }, (_, i) => {
+      const group = i % 3 ? '' : '<td rowspan="3">组</td>';
+      return '<tr>' + group + '<td></td>'.repeat(4) + '<td>$' + (i === 10 ? '\\Vec{x}' : 'x_' + i) + '$</td></tr>';
+    });
+    const md = '表 $A$<table>' + rows.join('') + '</table>注 $B$';
+    const html = renderMarkdownToHtml(md);
+    expect(html.match(/<tr>/g)).toHaveLength(25);
+    const spans = scanMarkdownMathSpans(md);
+    expect(spans).toHaveLength(27);
+    expect(Array.from(html.matchAll(/data-zmt-math-index="(\d+)"/g), m => Number(m[1])))
+      .toEqual(spans.map(span => span.index));
+    expect(html).toContain('zmt-math-has-error" data-zmt-math="inline" data-zmt-math-index="11"');
+    const fixed = replaceMathSpanInBlock(md, { mathIndex: 11, tex: '\\Vec{x}', kind: 'inline' }, '\\vec{x}');
+    expect(fixed?.markdown).toBe(md.replace('\\Vec{x}', '\\vec{x}'));
+    expect(renderMarkdownToHtml(fixed!.markdown)).not.toContain('zmt-math-has-error');
+  });
+
+  it('drops executable attributes, bounds spans and applies the existing image policy inside cells', () => {
+    const html = renderMarkdownToHtml([
+      '<table style="color:red" onload="run()"><tr id="outside">',
+      '<td rowspan="999999999" colspan="-1" onclick="run()">',
+      '<script>run()</script><img onerror="run()" src="https://bad.invalid/img">',
+      '<sup onload="run()">1</sup><iframe src="https://bad.invalid/"></iframe></td>',
+      '<td colspan="2" data-zmt-math="block">![image](https://images.invalid/test.png)</td>',
+      '</tr></table>',
+    ].join(''));
+    expect(html).toContain('<table>');
+    expect(html).toContain('<td>&lt;script&gt;');
+    expect(html).toContain('<td colspan="2"><span class="zmt-load-image"');
+    expect(html).not.toMatch(/<(?:script|img|iframe|sup)\b|<[^>]+\s(?:on\w+|style|rowspan|data-zmt-math|id)=/i);
+  });
+
+  it('keeps adjacent tables separate and ignores attribute math and unpaired cell delimiters during repair', () => {
+    const md = '开头 $a$\r\n<table title="$a$"><tr><td>$5</td><td>$b$</td></tr></table>' +
+      '<table><tr>\r\n<td colspan="1000" rowspan="65534">$$z$$</td><td>$b$</td></tr></table>注 $d$';
+    const html = renderMarkdownToHtml(md);
+    expect(html.match(/<table>/g)).toHaveLength(2);
+    expect(html).not.toMatch(/(?:rowspan|colspan|title)=/);
+    expect(html).toContain('data-zmt-math="block" data-zmt-math-index="2"');
+    const spans = scanMarkdownMathSpans(md);
+    expect(spans.map(s => s.tex)).toEqual(['a', 'b', 'z', 'b', 'd']);
+    for (const span of spans) expect(md.slice(span.start, span.end)).toBe(span.rawMatch);
+    const fixed = replaceMathSpanInBlock(md, { kind: 'inline', mathIndex: 3, tex: 'b' }, 'c');
+    expect(fixed?.markdown).toBe(md.replace('$$z$$</td><td>$b$', () => '$$z$$</td><td>$c$'));
+  });
+
+  it('leaves examples in code, malformed structures and nested tables inert', () => {
+    const table = '<table><tr><td>demo</td></tr></table>';
+    for (const sample of ['`' + table + '`', '~~~html\n' + table + '\n~~~',
+      '<table><tr><td>x</tr></table>', '<table><tr><td>' + table + '</td></tr></table>']) {
+      const html = renderMarkdownToHtml(sample);
+      expect(html).not.toContain('<table>');
+      expect(html).toContain('&lt;table&gt;');
+    }
   });
 });
 

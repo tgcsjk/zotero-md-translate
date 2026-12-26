@@ -13,6 +13,7 @@ import { KATEX_FONTFACE_CSS, KATEX_RULES_CSS, PANEL_CSS } from './generatedStyle
 import { safeDiagnostic, type CopyMode } from './prefs';
 import { ReadingNavigation, type ReadingPosition } from './readingNavigation';
 import { safeClearTimeout, safeSetTimeout } from './runtimeCompat';
+import { installSafeHtmlTables } from './safeHtmlTable';
 import { extractSelectionFormats, getSelectionRangeInContent } from './selectionCopy';
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
@@ -41,6 +42,20 @@ export interface AgentPromptReadyInfo {
   blockCount: number;
   pendingCount: number;
   skippedCoverSummary?: string;
+}
+
+/** Display names and Zotero attachment keys only, never task or storage paths. */
+export interface PanelFiles {
+  pdfName: string;
+  pdfKey: string;
+  translationName?: string;
+  translationKey?: string;
+}
+
+export interface PanelDocumentInfo {
+  title?: string;
+  filePath?: string;
+  files?: PanelFiles;
 }
 
 export interface FormulaRepairItem {
@@ -400,6 +415,7 @@ const sharedMd = new MarkdownIt({
 });
 installKatexPlugin(sharedMd);
 installSafeSupSubPlugin(sharedMd);
+installSafeHtmlTables(sharedMd);
 
 const defaultValidateLink = sharedMd.validateLink;
 const defaultImage = sharedMd.renderer.rules.image!;
@@ -661,6 +677,7 @@ export class MarkdownPanelView {
     const refreshBtn = this.btn('刷新', 'zmt-btn', '重新加载本地或外部 Agent 写入的 .zh.md 译文');
     this.retranslateBtn = this.btn('翻译 / 重译', 'zmt-btn', '优先复用 MinerU 解析缓存并重译，覆盖 .zh.md。按住 Shift 点击可强制重新解析');
     this.openFileBtn = this.btn('打开文件', 'zmt-btn', '用系统编辑器打开 .zh.md');
+    this.openFileBtn.disabled = true;
     const settingsBtn = this.btn('设置', 'zmt-btn', '打开插件设置');
     const closeBtn = this.btn('✕', 'zmt-btn zmt-btn-close', '关闭分屏');
 
@@ -1368,13 +1385,25 @@ export class MarkdownPanelView {
     this.logToggleBtn.classList.toggle('zmt-btn-active', visible);
   }
 
-  public setTitle(title: string): void {
+  public setTitle(title: string, placeholder = false): void {
+    // Loading may fail. Only replace a visible document's title with its body.
+    if (placeholder && (this.displayedPath || this.previewing)) return;
     this.titleEl.textContent = title || 'Markdown 译文';
     this.titleEl.title = title || '';
   }
 
-  public setMetaBadge(text: string): void {
+  public setMetaBadge(text: string, files?: PanelFiles): void {
+    const label = (name: string, key?: string) => key ? `${name}（${key}）` : name;
+    const details = [text];
+    if (files) {
+      details.push('PDF：' + label(files.pdfName, files.pdfKey));
+      if (files.translationName) {
+        details.push((this.previewing ? '候选稿：' : '正式译文：') + label(files.translationName, files.translationKey));
+      }
+    }
     this.badgeEl.textContent = text;
+    this.badgeEl.title = details.join('\n');
+    this.badgeEl.setAttribute('aria-label', details.join('，'));
     this.badgeEl.hidden = !text;
   }
 
@@ -1618,7 +1647,7 @@ export class MarkdownPanelView {
     }
   }
 
-  public showDocument(doc: ZmtDocument, info?: { title?: string; filePath?: string }): void {
+  public showDocument(doc: ZmtDocument, info?: PanelDocumentInfo): void {
     const same = info?.filePath && this.displayedPath === info.filePath;
     // A temporary preview may reuse block IDs for completely different text.
     const position = same ? (this.previewing ? this.previewPosition : this.readingPosition()) : undefined;
@@ -1630,8 +1659,9 @@ export class MarkdownPanelView {
       this.setTitle(info?.title || doc.meta.title || doc.meta.sourceFile || 'Markdown 译文');
     }
     const badgeParts: string[] = [`${doc.blocks.length} 段`];
+    if (info?.filePath) badgeParts.unshift('正式译文');
     if (doc.meta.parser) badgeParts.push(doc.meta.parser);
-    this.setMetaBadge(badgeParts.join(' · '));
+    this.setMetaBadge(badgeParts.join(' · '), info?.files);
     this.errorCardEl.hidden = true;
     this.openFileBtn.disabled = !info?.filePath;
     try {
@@ -1647,11 +1677,15 @@ export class MarkdownPanelView {
     }
   }
 
-  public showPartialBlocks(blocks: TranslatedBlock[], title?: string): void {
+  public showPartialBlocks(blocks: TranslatedBlock[], title?: string, files?: PanelFiles): void {
     if (!this.previewing) this.previewPosition = this.readingPosition();
+    // An unsuccessful preview can leave the previous body in place.
+    this.renderBlocks(blocks, true);
     this.previewing = true;
     if (title) this.setTitle(title);
-    this.renderBlocks(blocks, true);
+    this.openFileBtn.disabled = true;
+    const kind = files?.translationName ? '候选稿' : '临时预览';
+    this.setMetaBadge(`${kind}（只读） · ${blocks.length} 段`, files);
   }
 
   private isContentVisible(): boolean {
@@ -1808,6 +1842,7 @@ export class MarkdownPanelView {
   }
 
   private renderBlocks(blocks: TranslatedBlock[], isPartial: boolean, newFile = false): void {
+    if (!this.contextMenuEl.hidden) this.hideContextMenu();
     if (newFile) this.navigation.reset();
     if (blocks.length === 0) {
       if (!isPartial) {

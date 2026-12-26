@@ -1,6 +1,7 @@
 export * from './diagnostics.js';
 export * from './types.js';
 export * from './format/markdownCodec.js';
+export * from './format/htmlTable.js';
 export * from './format/mathPatch.js';
 export * from './align/matcher.js';
 export * from './align/tocMatcher.js';

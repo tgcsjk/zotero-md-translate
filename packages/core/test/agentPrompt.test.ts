@@ -67,6 +67,7 @@ describe('agent prompt package and lossless hydration', () => {
     expect(defaultPrompt).toContain('术语首次出现保留英文。');
     expect(defaultPrompt).toContain('IOPscience');
     expect(defaultPrompt).toContain('无需手写文末的');
+    expect(defaultPrompt).toMatch(/HTML 表格.*空单元格.*rowspan.*colspan/);
 
     const custom = renderAgentPrompt(
       {

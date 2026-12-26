@@ -11,7 +11,10 @@
     "build:plugin": "pnpm --filter @zmt/zotero-plugin build",
     "build:cli": "pnpm --filter @zmt/cli build",
     "typecheck": "pnpm -r typecheck",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:docs": "vitest run packages/cli/test/protocolExample.test.ts packages/zotero-plugin/test/documentation.test.ts",
+    "test:host": "python -B tools/host/run.py",
+    "check:xpi": "python -B tools/host/run.py --verify-only"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

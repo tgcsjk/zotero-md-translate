@@ -441,6 +441,64 @@ describe('latexToPlainText', () => {
 });
 
 describe('dual-format selection copy on real markdown-it + KaTeX output', () => {
+  it('preserves whole HTML table sources and keeps occupied and empty columns aligned in plain text', () => {
+    const md = [
+      '<table><caption>实验结果</caption>',
+      '<thead><tr><th rowspan="2">样本</th><th colspan="2">测量值</th></tr>',
+      '<tr><th>能量</th><th>温度</th></tr></thead>',
+      '<tbody><tr><td rowspan="0">H<sub>2</sub>O</td><td>$x^2$</td><td></td></tr>',
+      '<tr><td></td><td>5</td></tr></tbody>',
+      '<tfoot><tr><td colspan="3">说明</td></tr></tfoot></table>',
+    ].join('\n');
+    const { doc, content, sources } = buildRenderedContent([{ id: 'tab', md }]);
+    const range = doc.createRange();
+    range.selectNodeContents(content);
+    const result = extractSelectionFormats(range as unknown as Range, content as unknown as HTMLElement, sources);
+    expect(result.markdown).toBe(md);
+    expect(result.plainText).toBe('实验结果\n\n样本\t测量值\t\n\t能量\t温度\nH₂O\tx²\t\n\t\t5\n说明\t\t');
+    expect(serializeFragmentNode(content.querySelectorAll('table')[0] as unknown as Node, 'markdown')).toBe(
+      '实验结果\n\n| 样本 | 测量值 |  |\n| --- | --- | --- |\n|  | 能量 | 温度 |\n' +
+      '| H<sub>2</sub>O | $x^2$ |  |\n|  |  | 5 |\n| 说明 |  |  |'
+    );
+  });
+
+  it('handles selections cloned as bare rows or cells and does not expand malicious spans without limit', () => {
+    const md = '表注\n\n<table><tbody><tr><td rowspan="2">组</td><td>A</td><td>B</td></tr>' +
+      '<tr><td colspan="2">C</td></tr></tbody></table>\n\n后文';
+    const { doc, content, sources } = buildRenderedContent([{ id: 'tab', md }]);
+    const rows = content.querySelectorAll('tr');
+    const range = doc.createRange();
+    range.setStartBefore(rows[0]);
+    range.setEndAfter(rows[1]);
+    const copy = () => extractSelectionFormats(range as unknown as Range, content as unknown as HTMLElement, sources);
+    expect(copy().plainText).toBe('组\tA\tB\n\tC\t');
+    expect(copy().markdown).toBe('| 组 | A | B |\n| --- | --- | --- |\n|  | C |  |');
+    const cells = content.querySelectorAll('td');
+    range.setStartBefore(cells[1]);
+    range.setEndAfter(cells[2]);
+    expect(copy().plainText).toBe('A\tB');
+    expect(copy().markdown).toBe('| A | B |');
+
+    const huge = '<table><tr><td colspan="1000" rowspan="0">X</td></tr>' +
+      '<tr><td>Y</td></tr>'.repeat(200) + '</table>';
+    const bigTable = buildRenderedContent([{ id: 'wide', md: huge }]).content.querySelectorAll('table')[0];
+    expect(bigTable.querySelectorAll('td')[0].getAttribute('colspan')).toBeNull();
+    // Exercise the independent clipboard guard on an oversized DOM as well.
+    bigTable.querySelectorAll('td')[0].setAttribute('colspan', '1000');
+    bigTable.querySelectorAll('td')[0].setAttribute('rowspan', '0');
+    const plain = serializeFragmentNode(bigTable as unknown as Node, 'plain');
+    expect(plain.length).toBeLessThan(110000);
+    expect(plain.match(/Y/g)).toHaveLength(200);
+  });
+
+  it('respects fully spanned empty rows and resets rowspan at each row group', () => {
+    const md = '<table><tbody><tr><td colspan="2" rowspan="3">A</td><td>X</td></tr>' +
+      '<tr></tr><tr><td>Y</td></tr></tbody><tbody><tr><td>Z</td></tr></tbody></table>';
+    const { content } = buildRenderedContent([{ id: 'tab', md }]);
+    const table = content.querySelectorAll('table')[0] as unknown as Node;
+    expect(serializeFragmentNode(table, 'plain')).toBe('A\t\tX\n\t\t\n\t\tY\nZ\t\t');
+  });
+
   it('emits data-zmt-tex with preserved newlines and no duplicate math glyphs on full block copy', () => {
     const md = '对于任意 $\\alpha + \\beta \\leq \\gamma$，满足：\n\n$$\na = \\frac{1}{2}x^2\nb = \\sqrt{y}\n$$';
     const { doc, content, sources } = buildRenderedContent([{ id: 'b0', md }]);

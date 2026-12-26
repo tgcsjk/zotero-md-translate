@@ -5,6 +5,8 @@
 面向 **Zotero 7–10**（已在 Windows 版 Zotero 10.0.11 实测验证）的 PDF 全文翻译插件与 CLI / AI Agent 配套工具。  
 在 Zotero 阅读器内一键将学术论文 PDF 解析并翻译为**单文件 Markdown（`.zh.md`）附件**，支持左右分屏对照阅读、公式渲染、**公式无乱码复制**、原文与译文双向定位以及外部 AI Agent 互通。
 
+[**v0.3.7 下载与更新说明**](https://github.com/tgcsjk/zotero-md-translate/releases/tag/v0.3.7) · [使用与排错](docs/USER_GUIDE.md) · [Agent 协议](AGENT_PROTOCOL.md) · [开发与回归](docs/DEVELOPMENT.md)
+
 ---
 
 ## 为什么选择 PDF → Markdown？（告别公式乱码与排版崩坏）
@@ -79,7 +81,7 @@
 ## 安装方法
 
 ### 方式一：安装打包好的 `.xpi` 插件（推荐）
-1. 从本仓库的 **Releases** 页面下载最新版的 `zotero-md-translate-<版本号>.xpi`。
+1. 从本仓库的 [Releases](https://github.com/tgcsjk/zotero-md-translate/releases) 页面下载所需版本的 `zotero-md-translate-<版本号>.xpi`。
 2. 打开 Zotero，进入顶部菜单：**工具 → 插件**。
 3. 点击右上角齿轮图标 → **从文件安装附加组件...**，选择下载的 `.xpi` 文件完成安装。
 

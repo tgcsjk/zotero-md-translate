@@ -5,6 +5,8 @@ import {
   type AgentPromptReadyInfo,
   type FormulaRepairTarget,
   type NoticeOptions,
+  type PanelDocumentInfo,
+  type PanelFiles,
   type PanelViewCallbacks,
   type StepStage,
 } from './markdownPanelView';
@@ -123,7 +125,7 @@ export class SplitPanelManager {
     if (existing && (existing.pdfIframe !== reader._iframe || !existing.panelHost.isConnected)) {
       this.close(reader.tabID);
     } else if (existing) {
-      if (initialTitle) existing.view.setTitle(initialTitle);
+      if (initialTitle) existing.view.setTitle(initialTitle, true);
       return;
     }
 
@@ -454,15 +456,15 @@ export class SplitPanelManager {
     this.sessions.get(tabID)?.view.cancelRun(message);
   }
 
-  public showDocument(tabID: string, doc: ZmtDocument, info?: { title?: string; filePath?: string }): void {
+  public showDocument(tabID: string, doc: ZmtDocument, info?: PanelDocumentInfo): void {
     this.sessions.get(tabID)?.view.showDocument(doc, info);
   }
 
-  public showPartialBlocks(tabID: string, blocks: TranslatedBlock[], title?: string): void {
-    this.sessions.get(tabID)?.view.showPartialBlocks(blocks, title);
+  public showPartialBlocks(tabID: string, blocks: TranslatedBlock[], title?: string, files?: PanelFiles): void {
+    this.sessions.get(tabID)?.view.showPartialBlocks(blocks, title, files);
   }
 
-  public showProgress(tabID: string, event: ProgressEvent): void {
+  public showProgress(tabID: string, event: ProgressEvent, files?: PanelFiles): void {
     const session = this.sessions.get(tabID);
     if (!session) return;
     const { view } = session;
@@ -477,7 +479,7 @@ export class SplitPanelManager {
     }
     if (event.partialBlocks?.length && !session.previewFailed) {
       try {
-        view.showPartialBlocks(event.partialBlocks);
+        view.showPartialBlocks(event.partialBlocks, undefined, files);
       } catch {
         // This callback runs between paid requests. Keep translating and retry display after saving.
         session.previewFailed = true;

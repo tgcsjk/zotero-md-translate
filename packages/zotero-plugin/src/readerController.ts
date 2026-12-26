@@ -41,11 +41,12 @@ import {
   patchTranslationBlocks,
   readRevision,
   type BlockEdit,
+  type PdfContext,
   resolvePdfItem,
   saveTranslation,
 } from './attachmentStore';
 import { writeTextToClipboard } from './clipboard';
-import { validateKatexFormula, type FormulaRepairTarget } from './markdownPanelView';
+import { validateKatexFormula, type FormulaRepairTarget, type PanelFiles } from './markdownPanelView';
 import { readCachedMinerUBlocks } from './mineruCache';
 import { createMinerUParser } from './mineruDownload';
 import { extractBlocksFromReader } from './pdfjsExtractor';
@@ -65,6 +66,26 @@ import type { ZoteroItemLike, ZoteroReaderLike } from './zoteroTypes';
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 
+interface LoadedDocument {
+  doc: ZmtDocument;
+  filePath: string;
+  title: string;
+  itemID: number;
+  files: PanelFiles;
+}
+
+function displayName(path: string): string {
+  // Strip either platform's directory separators and direction/line overrides.
+  return safeDiagnostic((path.split(/[\\/]/).pop() || '').replace(/[\x00-\x1f\u202a-\u202e\u2066-\u2069]/g, ''));
+}
+
+function pdfFiles(ctx: PdfContext): PanelFiles {
+  return {
+    pdfName: displayName(ctx.pdfPath || ctx.pdfItem.attachmentFilename || ctx.baseName + '.pdf'),
+    pdfKey: ctx.pdfItem.key,
+  };
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -76,14 +97,14 @@ export class ReaderController {
   private readonly onOpenSettings: () => void;
   private readonly splitManager: SplitPanelManager;
   private readonly pdfLocator = new PdfLocator();
-  private readonly docsByTab = new Map<string, { doc: ZmtDocument; filePath: string; title: string }>();
+  private readonly docsByTab = new Map<string, LoadedDocument>();
   private readonly activeJobs = new Map<string, CompatAbortController>();
   private readonly blockJobs = new Map<string, CompatAbortController>();
   private readonly undoSnapshots = new Map<string, { previousTranslated: string; applied: string; filePath: string; label: string }>();
   private readonly prompts = new Map<string, { itemID: number; prompt: string; base: import('./attachmentStore').Revision; info: import('./markdownPanelView').AgentPromptReadyInfo }>();
   private readonly mouseUpCleanups = new Map<string, () => void>();
   private readonly selectionDocs = new Map<string, Document>();
-  private readonly readers = new Map<string, { reader: ZoteroReaderLike; owner?: Window; detach: () => void }>();
+  private readonly readers = new Map<string, { reader: ZoteroReaderLike; itemID: number; owner?: Window; detach: () => void }>();
   private readonly panelLoads = new Map<string, object>();
   private tabObserver?: string;
   private disposed = false;
@@ -197,8 +218,16 @@ export class ReaderController {
     });
   }
 
-  private openFile(tabID: string): void {
+  private currentDocument(tabID: string): LoadedDocument | undefined {
     const cached = this.docsByTab.get(tabID);
+    const tracked = this.readers.get(tabID);
+    // A toolbar callback may arrive before the next reader/render notification.
+    if (tracked && tracked.reader.itemID !== cached?.itemID) return;
+    return cached;
+  }
+
+  private openFile(tabID: string): void {
+    const cached = this.currentDocument(tabID);
     if (!cached?.filePath) return;
     try { Zotero.launchFile(cached.filePath); }
     catch (err) {
@@ -208,10 +237,12 @@ export class ReaderController {
     }
   }
 
-  private showPendingDraft(reader: ZoteroReaderLike, draft: PendingDraft) {
+  private showPendingDraft(reader: ZoteroReaderLike, draft: PendingDraft, ctx: PdfContext) {
     const tabID = reader.tabID;
     if (draft.text && !this.docsByTab.has(tabID)) {
-      this.splitManager.showPartialBlocks(tabID, parseZmtMarkdown(draft.text).blocks, '候选稿预览（只读）');
+      this.splitManager.showPartialBlocks(tabID, parseZmtMarkdown(draft.text).blocks, ctx.displayTitle, {
+        ...pdfFiles(ctx), translationName: displayName(draft.path),
+      });
     }
     if (!this.agentWatchers.has(tabID)) this.watchAgentOutput(reader, { outputPath: draft.path, sidecarPath: '' }, 0);
     this.splitManager.showNotice(tabID, draft.message, {
@@ -231,18 +262,30 @@ export class ReaderController {
     this.splitManager.showNotice(reader.tabID, copied ? '已重新复制本次提示词' : '复制未成功，请重试。');
   }
 
-  private mirrorDocument(tabID: string): void {
-    const entry = this.docsByTab.get(tabID);
-    if (!entry?.filePath) return;
+  private displayDocument(
+    tabID: string, ctx: PdfContext, doc: ZmtDocument, filePath: string, translationKey?: string, mirror = true
+  ): string {
+    const translationName = displayName(filePath);
+    const entry: LoadedDocument = {
+      doc, filePath, title: ctx.displayTitle, itemID: ctx.pdfItem.id,
+      files: { ...pdfFiles(ctx), translationName, translationKey },
+    };
+    this.resetDocument(tabID);
+    this.docsByTab.set(tabID, entry);
+    this.splitManager.showDocument(tabID, doc, entry);
+    if (!mirror || !filePath) return translationName;
     for (const [id, other] of this.docsByTab) {
-      if (id === tabID || other.filePath !== entry.filePath) continue;
+      if (id === tabID || other.filePath !== filePath || other.itemID !== entry.itemID ||
+          this.readers.get(id)?.reader.itemID !== entry.itemID) continue;
       this.resetDocument(id);
       this.docsByTab.set(id, entry);
-      this.splitManager.showDocument(id, entry.doc, { title: entry.title, filePath: entry.filePath });
+      this.splitManager.showDocument(id, doc, entry);
     }
+    return translationName;
   }
 
   private resetDocument(tabID: string): void {
+    this.panelLoads.delete(tabID);
     this.clearTabBlockState(tabID);
     this.prompts.delete(tabID);
     this.clearAgentWatcher(tabID);
@@ -314,12 +357,12 @@ export class ReaderController {
     edits: BlockEdit[], label: string, signal: AbortSignal
   ): Promise<void> {
     await commitDocument(pdf.id, async () => {
-      const cached = this.docsByTab.get(tabID);
+      const cached = this.currentDocument(tabID);
       if (!cached || cached.filePath !== base.filePath || this.findReader(tabID)?.itemID !== pdf.id ||
           signal.aborted) throw new Error('当前任务已失效。');
       const doc = await patchTranslationBlocks(pdf, cached.filePath, base.doc, edits, signal);
       for (const [id, entry] of this.docsByTab) {
-        if (entry.filePath !== cached.filePath) continue;
+        if (entry.filePath !== cached.filePath || entry.itemID !== pdf.id) continue;
         this.docsByTab.set(id, { ...entry, doc });
         const previous = new Map(entry.doc.blocks.map(b => [b.id, b]));
         for (const block of doc.blocks) {
@@ -347,7 +390,7 @@ export class ReaderController {
   }
 
   public async retranslateSelectedBlocks(tabID: string, rawBlockIds: string[]): Promise<boolean> {
-    const cached = this.docsByTab.get(tabID);
+    const cached = this.currentDocument(tabID);
     if (!cached) return false;
     if (this.activeJobs.has(tabID)) {
       this.splitManager.showNotice(tabID, '整篇翻译正在进行中，请等待完成后再局部重译。', { tone: 'warn' });
@@ -507,7 +550,7 @@ export class ReaderController {
   }
 
   public async repairFormulaForBlock(tabID: string, target: FormulaRepairTarget): Promise<boolean> {
-    const cached = this.docsByTab.get(tabID);
+    const cached = this.currentDocument(tabID);
     if (!cached) return false;
     if (this.activeJobs.has(tabID)) {
       this.splitManager.showNotice(tabID, '整篇翻译正在进行中，请等待完成后再修复公式。', { tone: 'warn' });
@@ -744,7 +787,7 @@ export class ReaderController {
   public async undoBlockChange(tabID: string, blockId: string): Promise<boolean> {
     const key = this.blockKey(tabID, blockId);
     const snap = this.undoSnapshots.get(key);
-    const cached = this.docsByTab.get(tabID);
+    const cached = this.currentDocument(tabID);
     if (!snap || !cached) return false;
     if (this.blockJobs.has(key)) {
       this.splitManager.showNotice(tabID, '该段正在处理中，请稍候…', { tone: 'warn' });
@@ -775,8 +818,8 @@ export class ReaderController {
   }
 
   private closePanel(tabID: string): void {
-    this.panelLoads.delete(tabID);
     this.resetDocument(tabID);
+    this.docsByTab.delete(tabID);
     this.pdfLocator.clearTab(tabID);
     this.splitManager.close(tabID);
   }
@@ -809,21 +852,23 @@ export class ReaderController {
     const tabID = reader.tabID;
     const previous = this.readers.get(tabID);
     const owner = reader._iframe?.ownerDocument?.defaultView ?? undefined;
-    if (previous?.reader === reader && previous.owner === owner) return;
-    if (previous && previous.reader.itemID !== reader.itemID) this.disposeReader(tabID);
+    // Zotero may reuse the same reader object; keep the previous item ID by value.
+    if (previous?.reader === reader && previous.owner === owner && previous.itemID === reader.itemID) return;
+    if (previous && previous.itemID !== reader.itemID) this.disposeReader(tabID);
     else previous?.detach();
     const unload = () => {
       if (this.readers.get(tabID)?.reader === reader) this.disposeReader(tabID);
     };
     owner?.addEventListener('unload', unload, { once: true });
-    this.readers.set(tabID, { reader, owner, detach: () => owner?.removeEventListener('unload', unload) });
+    this.readers.set(tabID, { reader, itemID: reader.itemID, owner, detach: () => owner?.removeEventListener('unload', unload) });
   }
 
   private beginLoad(reader: ZoteroReaderLike): () => boolean {
     this.trackReader(reader);
+    const { tabID, itemID } = reader;
     const token = {};
-    this.panelLoads.set(reader.tabID, token);
-    return () => !this.disposed && this.panelLoads.get(reader.tabID) === token;
+    this.panelLoads.set(tabID, token);
+    return () => !this.disposed && reader.itemID === itemID && reader.tabID === tabID && this.panelLoads.get(tabID) === token;
   }
 
   private disposeReader(tabID: string): void {
@@ -838,7 +883,6 @@ export class ReaderController {
     this.selectionDocs.delete(tabID);
     this.toolbarMenuCleanups.get(tabID)?.();
     this.toolbarMenuCleanups.delete(tabID);
-    this.docsByTab.delete(tabID);
   }
 
   public disposeWindow(window: Window): void {
@@ -1402,7 +1446,7 @@ export class ReaderController {
   }
 
   private alignSelection(tabID: string, text: string, pageIndex: number, rects?: BBox[]): boolean {
-    const cached = this.docsByTab.get(tabID);
+    const cached = this.currentDocument(tabID);
     if (!cached) return false;
     const match = matchSelectionToBlock(cached.doc.meta, {
       text,
@@ -1461,6 +1505,7 @@ export class ReaderController {
     reader = this.readerContext(reader);
     const current = this.beginLoad(reader);
     this.splitManager.open(reader, '正在加载...');
+    let ctx: PdfContext | undefined;
     try {
       const pdfItem = await Zotero.Items.getAsync(reader.itemID);
       if (!current()) return;
@@ -1469,7 +1514,7 @@ export class ReaderController {
         return;
       }
 
-      const ctx = await getPdfContext(pdfItem);
+      ctx = await getPdfContext(pdfItem);
       if (!current()) return;
       this.splitManager.open(reader, ctx.displayTitle);
 
@@ -1477,17 +1522,8 @@ export class ReaderController {
         const existing = await syncExternalTranslation(pdfItem, { mode: 'open' });
         if (!current()) return;
         if (existing) {
-          this.resetDocument(reader.tabID);
-          this.docsByTab.set(reader.tabID, {
-            doc: existing.doc,
-            filePath: existing.filePath,
-            title: ctx.displayTitle,
-          });
-          if (existing.importedFromSidecar) this.mirrorDocument(reader.tabID);
-          this.splitManager.showDocument(reader.tabID, existing.doc, {
-            title: ctx.displayTitle,
-            filePath: existing.filePath,
-          });
+          const name = this.displayDocument(reader.tabID, ctx, existing.doc, existing.filePath,
+            existing.attachment.key, existing.importedFromSidecar);
           const suffix = existing.importedFromSidecar
             ? existing.hydrated
               ? '（已自动补全定位索引并导入附件）'
@@ -1498,7 +1534,7 @@ export class ReaderController {
           this.splitManager.appendLog(
             reader.tabID,
             'info',
-            `已加载译文：${ctx.mdFileName}（${existing.doc.blocks.length} 段）${suffix}`
+            `已加载译文：${name}（${existing.doc.blocks.length} 段）${suffix}`
           );
           return;
         }
@@ -1507,7 +1543,7 @@ export class ReaderController {
       await this.runTranslationForReader(reader, { forceRetranslate });
     } catch (err) {
       if (!current()) return;
-      if (err instanceof PendingDraft) return this.showPendingDraft(reader, err);
+      if (ctx && err instanceof PendingDraft) return this.showPendingDraft(reader, err, ctx);
       const msg = err instanceof Error ? err.message : String(err);
       const stack = err instanceof Error ? err.stack : undefined;
       Zotero.logError(new Error(safeDiagnostic(err)));
@@ -1524,10 +1560,11 @@ export class ReaderController {
     reader = this.readerContext(reader);
     const current = this.beginLoad(reader);
     this.splitManager.open(reader);
+    let ctx: PdfContext | undefined;
     try {
       const pdfItem = await Zotero.Items.getAsync(reader.itemID);
-      if (!pdfItem) return false;
-      const ctx = await getPdfContext(pdfItem);
+      if (!current() || !pdfItem) return false;
+      ctx = await getPdfContext(pdfItem);
       if (!current()) return false;
       const task = this.prompts.get(reader.tabID);
       const synced = await syncExternalTranslation(pdfItem, {
@@ -1537,6 +1574,7 @@ export class ReaderController {
       if (!synced) {
         if (!options.silentIfMissing) {
           const target = await resolveAgentOutputTarget(pdfItem);
+          if (!current()) return false;
           this.splitManager.showNotice(
             reader.tabID,
             `暂未找到译文文件（${target.mdFileName}），请先完成翻译或检查输出路径。`
@@ -1545,31 +1583,21 @@ export class ReaderController {
         return false;
       }
 
-      this.resetDocument(reader.tabID);
-      this.docsByTab.set(reader.tabID, {
-        doc: synced.doc,
-        filePath: synced.filePath,
-        title: ctx.displayTitle,
-      });
-      this.mirrorDocument(reader.tabID);
-      this.splitManager.showDocument(reader.tabID, synced.doc, {
-        title: ctx.displayTitle,
-        filePath: synced.filePath,
-      });
+      const name = this.displayDocument(reader.tabID, ctx, synced.doc, synced.filePath, synced.attachment.key);
 
       const details: string[] = [];
       if (synced.importedFromSidecar) details.push('已导入为正式附件');
       if (synced.hydrated) details.push('已自动补全段落定位索引');
       if (synced.cleanedStagingCopy) details.push('已清理暂存副本');
       const prefix = options.autoTriggered ? '检测到外部 Agent 已写入译文，已自动加载' : '已刷新加载译文';
-      const msg = `${prefix}：${ctx.mdFileName}（${synced.doc.blocks.length} 段）${details.length ? ' · ' + details.join('，') : ''}`;
+      const msg = `${prefix}：${name}（${synced.doc.blocks.length} 段）${details.length ? ' · ' + details.join('，') : ''}`;
       this.splitManager.showNotice(reader.tabID, msg);
       this.splitManager.appendLog(reader.tabID, 'info', msg);
       return true;
     } catch (err) {
       if (!current()) return false;
-      if (err instanceof PendingDraft) {
-        this.showPendingDraft(reader, err);
+      if (ctx && err instanceof PendingDraft) {
+        this.showPendingDraft(reader, err, ctx);
         return false;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -1637,7 +1665,7 @@ export class ReaderController {
       const paper = getPaperContext(ctx.parentItem);
       const parserLabel = cfg.parserProvider === 'pdfjs' ? '内置 PDF.js' : `MinerU (${cfg.mineruModelVersion})`;
 
-      if (abortController.signal.aborted) return false;
+      if (abortController.signal.aborted || reader.itemID !== pdfItem.id) return false;
       this.splitManager.open(reader, ctx.displayTitle);
       this.splitManager.startRun(
         reader.tabID,
@@ -1787,7 +1815,7 @@ export class ReaderController {
 
       const ctx = await getPdfContext(pdfItem);
       const expected = options.forceRetranslate !== false ? await readRevision(pdfItem) : undefined;
-      if (abortController.signal.aborted) return null;
+      if (abortController.signal.aborted || reader.itemID !== pdfItem.id) return null;
       this.splitManager.open(reader, ctx.displayTitle);
 
       const cfg = getPluginConfig();
@@ -1822,11 +1850,12 @@ export class ReaderController {
       const translator = this.createTranslator(cfg);
 
       let zmtDoc: ZmtDocument;
+      const files = pdfFiles(ctx);
       const outcome: Pick<import('@zmt/core').ProgressEvent, 'summary'> = {};
       const progress = (ev: import('@zmt/core').ProgressEvent) => {
         if (ev.summary) outcome.summary = ev.summary;
-        if (this.activeJobs.get(reader.tabID) === abortController && !abortController.signal.aborted) {
-          this.splitManager.showProgress(reader.tabID, ev);
+        if (this.activeJobs.get(reader.tabID) === abortController && !abortController.signal.aborted && reader.itemID === pdfItem.id) {
+          this.splitManager.showProgress(reader.tabID, ev, files);
         }
       };
 
@@ -1897,33 +1926,23 @@ export class ReaderController {
       }
       if (!zmtDoc.blocks.some(block => block.translated.trim())) throw new Error('未生成有效译文，原文件已保留。');
       currentStageLabel = '步骤 4：保存附件';
-      this.splitManager.setStep(reader.tabID, 'saving', `正在保存到文献条目 (${ctx.mdFileName})...`);
+      this.splitManager.setStep(reader.tabID, 'saving', '正在保存译文附件...');
       const saved = await commitDocument(pdfItem.id, () => saveTranslation(pdfItem, zmtDoc.markdown, {
         replaceExisting: options.forceRetranslate !== false,
         fileName: ctx.mdFileName, expected, signal: abortController.signal,
       }));
 
-      if (this.activeJobs.get(reader.tabID) !== abortController) {
+      if (this.activeJobs.get(reader.tabID) === abortController) await retireAgentTask(pdfItem).catch(() => undefined);
+      if (this.activeJobs.get(reader.tabID) !== abortController || reader.itemID !== pdfItem.id) {
         return { filePath: saved.filePath, blockCount: zmtDoc.blocks.length };
       }
       zmtDoc.markdown = saved.markdown;
-      this.resetDocument(reader.tabID);
-      this.docsByTab.set(reader.tabID, {
-        doc: zmtDoc,
-        filePath: saved.filePath,
-        title: ctx.displayTitle,
-      });
-      await retireAgentTask(pdfItem).catch(() => undefined);
-      this.mirrorDocument(reader.tabID);
-      this.splitManager.showDocument(reader.tabID, zmtDoc, {
-        title: ctx.displayTitle,
-        filePath: saved.filePath,
-      });
+      const name = this.displayDocument(reader.tabID, ctx, zmtDoc, saved.filePath, saved.attachment.key);
       const stats = outcome.summary;
       const missing = stats?.missingIds ?? [];
       const counts = stats ? `已译 ${stats.translated} 段，按规则保留 ${stats.preserved} 段，待补译 ${missing.length} 段` : `共 ${zmtDoc.blocks.length} 段`;
       this.splitManager.finishRun(reader.tabID,
-        `${saved.updated ? '已更新' : '已保存'}附件 ${ctx.mdFileName}。${counts}`);
+        `${saved.updated ? '已更新' : '已保存'}附件 ${name}。${counts}`);
       if (missing.length) {
         const jump = (index: number) => {
           if (this.docsByTab.get(reader.tabID)?.doc !== zmtDoc) return;
@@ -1941,7 +1960,7 @@ export class ReaderController {
       return { filePath: saved.filePath, blockCount: zmtDoc.blocks.length };
     } catch (err) {
       if (this.activeJobs.get(reader.tabID) !== abortController) return null;
-      const previous = this.docsByTab.get(reader.tabID);
+      const previous = this.currentDocument(reader.tabID);
       if (previous) this.splitManager.showDocument(reader.tabID, previous.doc, previous);
       if (abortController.signal.aborted) {
         this.splitManager.cancelRun(reader.tabID, `已在「${currentStageLabel}」中断并取消翻译`);
@@ -1964,12 +1983,12 @@ export class ReaderController {
     pdfItem: ZoteroItemLike,
     doc: ZmtDocument,
     filePath: string,
-    openSplitView: boolean
+    openSplitView: boolean,
+    attachmentKey?: string
   ): Promise<void> {
     const ctx = await getPdfContext(pdfItem);
-    const readers = Zotero.Reader._readers ?? [];
     await retireAgentTask(pdfItem).catch(() => undefined);
-    const matching = readers.filter((r) => r.itemID === pdfItem.id);
+    const matching = (Zotero.Reader._readers ?? []).filter((r) => r.itemID === pdfItem.id);
 
     if (matching.length === 0 && openSplitView) {
       const opened = await Zotero.Reader.open(pdfItem.id);
@@ -1979,16 +1998,13 @@ export class ReaderController {
     for (const raw of matching) {
       const reader = this.readerContext(raw);
       if (this.disposed) return;
+      if (reader.itemID !== pdfItem.id) continue;
       this.trackReader(reader);
-      this.resetDocument(reader.tabID);
-      this.docsByTab.set(reader.tabID, { doc, filePath, title: ctx.displayTitle });
-      if (openSplitView || this.splitManager.isOpen(reader.tabID)) {
-        this.splitManager.open(reader, ctx.displayTitle);
-        this.splitManager.showDocument(reader.tabID, doc, {
-          title: ctx.displayTitle,
-          filePath,
-        });
-        this.splitManager.finishRun(reader.tabID, `已通过本地接口更新译文：${ctx.mdFileName}（${doc.blocks.length} 段）`);
+      const visible = openSplitView || this.splitManager.isOpen(reader.tabID);
+      if (visible) this.splitManager.open(reader, ctx.displayTitle);
+      const name = this.displayDocument(reader.tabID, ctx, doc, filePath, attachmentKey, false);
+      if (visible) {
+        this.splitManager.finishRun(reader.tabID, `已通过本地接口更新译文：${name}（${doc.blocks.length} 段）`);
       }
     }
   }

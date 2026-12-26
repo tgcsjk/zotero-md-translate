@@ -5,6 +5,7 @@ import type {
   ZmtDocumentMeta,
   ZmtMetaBlock,
 } from '../types.js';
+import { scanHtmlTables } from './htmlTable.js';
 
 const MAX_SRC_LEN = 3600;
 const VALID_ID = /^[A-Za-z0-9._-]+$/;
@@ -145,35 +146,60 @@ export function serializeZmtMarkdown(
   return `${body}${body ? '\n\n' : ''}<!-- zt-meta:v1\n${metaJson}\n-->\n`;
 }
 
+function inferBlockFormat(text: string, hasTable?: boolean): { type: BlockType; level?: number } {
+  const heading = text.match(/^(#{1,6})\s+/);
+  if (heading) return { type: 'heading', level: heading[1].length };
+  if (/^\$\$[\s\S]*\$\$$/.test(text)) return { type: 'equation' };
+  if (/^(```|~~~)[\s\S]*\1$/.test(text)) return { type: 'code' };
+  if (/^\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(text) || (hasTable ?? scanHtmlTables(text).size > 0)) return { type: 'table' };
+  if (/^(\s*[-*+]|\s*\d+\.)\s+/m.test(text)) return { type: 'list' };
+  return { type: 'text' };
+}
+
 function splitPlainMarkdownToBlocks(markdown: string): TranslatedBlock[] {
   const trimmed = markdown.trim();
   if (!trimmed) return [];
 
-  // Split by blank lines while preserving fenced code blocks and $$...$$ math blocks
+  // Split by blank lines while preserving fenced code, $$ math and HTML tables.
   const lines = trimmed.split(/\r?\n/);
-  const chunks: string[] = [];
+  const tables = scanHtmlTables(trimmed);
+  const blocks: TranslatedBlock[] = [];
+  let hasTable = false;
   let buf: string[] = [];
-  let inFence = false;
+  let fence = '';
   let inMath = false;
 
   const flush = () => {
     const text = buf.join('\n').trim();
-    if (text) chunks.push(text);
+    if (text) blocks.push({
+      id: `b${blocks.length}`, page: 0, ...inferBlockFormat(text, hasTable), src: '', translated: text,
+    });
     buf = [];
+    hasTable = false;
   };
 
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence || (!inMath && marker)) {
+      if (!fence) fence = marker![1];
+      else if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = '';
       buf.push(line);
       continue;
     }
-    if (!inFence && /^\s*\$\$\s*$/.test(line)) {
+    if (/^\s*\$\$\s*$/.test(line)) {
       inMath = !inMath;
       buf.push(line);
       continue;
     }
-    if (!inFence && !inMath && line.trim() === '') {
+    const run = tables.get(i);
+    if (run) {
+      hasTable = true;
+      buf.push(lines.slice(i, run.endLine + 1).join('\n'));
+      i = run.endLine;
+      continue;
+    }
+    if (!inMath && line.trim() === '') {
       flush();
       continue;
     }
@@ -181,31 +207,7 @@ function splitPlainMarkdownToBlocks(markdown: string): TranslatedBlock[] {
   }
   flush();
 
-  return chunks.map((chunk, i) => {
-    const headingMatch = chunk.match(/^(#{1,6})\s+/);
-    let type: BlockType = 'text';
-    let level: number | undefined;
-    if (headingMatch) {
-      type = 'heading';
-      level = headingMatch[1].length;
-    } else if (/^\$\$[\s\S]*\$\$$/.test(chunk)) {
-      type = 'equation';
-    } else if (/^```[\s\S]*```$/.test(chunk)) {
-      type = 'code';
-    } else if (/^\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(chunk)) {
-      type = 'table';
-    } else if (/^(\s*[-*+]|\s*\d+\.)\s+/m.test(chunk)) {
-      type = 'list';
-    }
-    return {
-      id: `b${i}`,
-      page: 0,
-      type,
-      level,
-      src: '',
-      translated: chunk,
-    };
-  });
+  return blocks;
 }
 
 export interface ParsedAnchorSection {
@@ -264,31 +266,13 @@ function parseAnchorSections(body: string): Map<string, string> {
 function blocksFromAnchoredBody(body: string): TranslatedBlock[] {
   const sections = parseAnchorSectionList(body);
   if (sections.length === 0) return splitPlainMarkdownToBlocks(body);
-  return sections.map((s) => {
-    const headingMatch = s.content.match(/^(#{1,6})\s+/);
-    let type: BlockType = 'text';
-    let level: number | undefined;
-    if (headingMatch) {
-      type = 'heading';
-      level = headingMatch[1].length;
-    } else if (/^\$\$[\s\S]*\$\$$/.test(s.content)) {
-      type = 'equation';
-    } else if (/^```[\s\S]*```$/.test(s.content)) {
-      type = 'code';
-    } else if (/^\|.+\|\s*\r?\n\|[\s:|-]+\|/.test(s.content)) {
-      type = 'table';
-    } else if (/^(\s*[-*+]|\s*\d+\.)\s+/m.test(s.content)) {
-      type = 'list';
-    }
-    return {
-      id: s.id,
-      page: s.pageHint ?? 0,
-      type,
-      ...(level !== undefined ? { level } : {}),
-      src: '',
-      translated: s.content,
-    };
-  });
+  return sections.map((s) => ({
+    id: s.id,
+    page: s.pageHint ?? 0,
+    ...inferBlockFormat(s.content),
+    src: '',
+    translated: s.content,
+  }));
 }
 
 export function parseZmtMarkdown(markdown: string): ZmtDocument {

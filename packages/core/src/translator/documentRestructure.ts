@@ -1,5 +1,7 @@
 import { computeTextMatchScore, normalizeText } from '../align/matcher.js';
 import type { BBox, SourceBlock } from '../types.js';
+import { FIGURE_CAPTION_HEAD_RE, TABLE_CAPTION_HEAD_RE, planFigureCleanup } from './figureNoise.js';
+export { cleanFigureCaptionText } from './figureNoise.js';
 
 export interface RestructureOptions {
   firstContentPage: number;
@@ -95,12 +97,6 @@ const PACS_CAPTURE_RE = new RegExp(
   `(?:pacs\\s*(?:number(?:\\(s\\)|s)?|nos?\\.?|codes?)?|physics\\s+and\\s+astronomy\\s+classification\\s+scheme(?:\\s*\\(pacs\\))?)\\s*[:：]?\\s*(${PACS_CODE_TOKEN}(?:\\s*[,;]\\s*${PACS_CODE_TOKEN})*)\\.?`,
   'i'
 );
-
-const FIGURE_CAPTION_HEAD_RE =
-  /^(?:(?:extended\s+data|supplementary|supplemental|supporting)\s+)?(?:fig(?:ure)?s?\.?|scheme|plate|chart)\s*(?:[A-Z]?\d+[a-z]?|[IVXLCDM]+)(?:\s*[:：.|—–\-]|\s+)|^(?:扩展数据|补充|附)?图\s*[A-Za-z]?\d+(?:\s*[:：.|—–\-]|\s|$)/i;
-
-const TABLE_CAPTION_HEAD_RE =
-  /^(?:(?:extended\s+data|supplementary|supplemental|supporting)\s+)?table\s*(?:[A-Z]?\d+[a-z]?|[IVXLCDM]+)(?:\s*[:：.|—–\-]|\s+)|^(?:扩展数据|补充|附)?表\s*[A-Za-z]?\d+(?:\s*[:：.|—–\-]|\s|$)/i;
 
 const PACS_CODE_LIST_RE =
   /^\d{2}\s*\.\s*\d{2}\s*\.\s*[-+A-Za-z0-9]{1,3}(?:\s*[,;]\s*\d{2}\s*\.\s*\d{2}\s*\.\s*[-+A-Za-z0-9]{1,3})*[.]?\s*$/;
@@ -348,7 +344,9 @@ export function isSequentialAffiliationContinuation(
 }
 
 export function isBylineLike(src: string, nearAffiliation: boolean): boolean {
-  const t = src.trim();
+  // MinerU sometimes escapes an author asterisk for Markdown, even inside <sup>.
+  // Normalize the marker only for classification; preserve the original source.
+  const t = src.trim().replace(/<sup>\s*\\\*\s*<\/sup>/gi, '<sup>*</sup>');
   if (!t || t.length > 2000 || /[!?。]|[a-z]{3,}\.\s+[A-Z]/.test(t)) return false;
   if (/^(?:authors?\s*[:：]|作者[：:])/i.test(t)) return true;
 
@@ -371,7 +369,8 @@ export function isBylineLike(src: string, nearAffiliation: boolean): boolean {
     return Boolean(marks && marks.length >= 3 && /[,，、]/.test(t));
   }
   if (marks && (nearAffiliation || (marks.length > 1 && /[,，、]/.test(t)))) return true;
-  const names = t.split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
+  const names = t.replace(/<sup>[\d,*†‡§¶✉\uFE0F ]{1,12}<\/sup>/giu, '')
+    .split(/\s*(?:\b(?:and|und|et|y)\b|&|,|;|、|，)\s*/i).filter(Boolean);
   if (names.length < 2 && !nearAffiliation) return false;
   return (
     names.length > 0 &&
@@ -392,68 +391,6 @@ function splitInlineSuperscriptItems(line: string): string[] {
   if (!trimmed) return [];
   const parts = trimmed.split(INLINE_SUP_SPLIT_RE).map((p) => p.trim()).filter(Boolean);
   return parts.length >= 2 ? parts : [trimmed];
-}
-
-function isFigureSublabelLine(line: string): boolean {
-  const t = line.trim();
-  if (!t) return true;
-  if (FIGURE_CAPTION_HEAD_RE.test(t) || TABLE_CAPTION_HEAD_RE.test(t)) return false;
-
-  // Pure subpanel labels: a, C, (a), a), [a], (i)-(vii), a, b, a–c
-  if (/^[(\[]?[A-Za-z][)\].]?$/.test(t)) return true;
-  if (/^[(\[](?:i{1,3}|iv|v|vi{0,2})[)\]]$/i.test(t)) return true;
-  if (/^[(\[]?[A-Za-z]\s*[,/&–—-]\s*[A-Za-z][)\]]?$/.test(t)) return true;
-
-  // Pure OCR artifacts / single-stroke glyphs / 1-2 bare digits
-  if (/^(?:\d{1,2}|[一丨丶丿乙—–\-_|｜/\\「」『』\[\](){}.,:;•·~+*=<>°′″]+)$/.test(t)) {
-    return true;
-  }
-
-  // Math-only axis labels with optional unit, e.g. "$B _ { \perp }$ (T)"
-  if (/\$[^$]+\$/.test(t)) {
-    const stripped = t
-      .replace(/\$[^$]*\$/g, ' ')
-      .replace(/<\/?(?:sup|sub)>/gi, ' ')
-      .replace(/\([A-Za-z0-9μµΩÅ°/%^.\-/\s]{1,12}\)/g, ' ');
-    if (!/\p{L}/u.test(stripped)) return true;
-  }
-
-  return false;
-}
-
-function isContextualPlotTagLine(line: string): boolean {
-  const t = line.trim();
-  if (isFigureSublabelLine(t)) return true;
-  // Short alphanumeric device/panel code, e.g. T2, SC1
-  if (/^[A-Za-z]{1,3}[-_]?\d{1,3}[A-Za-z]?$/.test(t)) return true;
-  // Bare scale-bar measurement, e.g. 10 μm, 3 nm, 0.5 T
-  if (/^\d+(?:\.\d+)?\s*(?:nm|μm|µm|um|mm|cm|pm|Å|mK|K|T|mT|V|mV|eV|meV|GHz|MHz|kHz|Hz)$/i.test(t)) {
-    return true;
-  }
-  // Short axis equation, e.g. D/ε0 = 1.015V/nm
-  if (
-    t.length <= 32 &&
-    /^[A-Za-zΔδεαβγθφμνρσΩ][A-Za-z0-9_/\\^()₀-₉⁰-⁹.\s]{0,12}\s*[=≈<>]\s*[-+]?\d[\d.,eE×x^−\-]*\s*[A-Za-zμµΩÅ/%·\-]{0,10}$/u.test(
-      t
-    )
-  ) {
-    return true;
-  }
-  return false;
-}
-
-export function cleanFigureCaptionText(src: string, pageHasSubstantiveCaption: boolean): string {
-  const lines = src.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return '';
-  const kept = lines.filter((line) => !isFigureSublabelLine(line));
-  if (kept.length === 0) return '';
-  const hasHeader = kept.some(
-    (l) => FIGURE_CAPTION_HEAD_RE.test(l) || TABLE_CAPTION_HEAD_RE.test(l)
-  );
-  if (pageHasSubstantiveCaption && !hasHeader && kept.every((l) => isContextualPlotTagLine(l))) {
-    return '';
-  }
-  return kept.join('\n');
 }
 
 function isCaptionSubpanelContinuation(text: string): boolean {
@@ -1042,6 +979,24 @@ function isTwoColumnWrap(prev: SourceBlock, next: SourceBlock): boolean {
   return prev.bbox[2] <= 540 && next.bbox[0] >= 460 && prev.bbox[3] > next.bbox[1] + 150;
 }
 
+// A table normally ends a paragraph. Make a narrow exception when the left
+// column ends above a figure and the right column resumes just below a table.
+function continuesAcrossColumnFloats(prev: SourceBlock, next: SourceBlock, floats: SourceBlock[]): boolean {
+  const left = prev.bbox;
+  const right = next.bbox;
+  if (!left || !right || prev.page !== next.page || left[2] > right[0] + 8) return false;
+  if (!/^[a-z]/.test(next.src.trim()) || !/[a-z,\-]$/.test(prev.src.trim())) return false;
+  const tables = floats.filter((b) => b.type === 'table');
+  const figure = floats.find((b) => b.type === 'figure_caption');
+  const table = tables[0];
+  if (tables.length !== 1 || !table.bbox || !figure?.bbox ||
+      figure.page !== prev.page || table.page !== prev.page) return false;
+  const inColumn = (box: BBox, column: BBox) =>
+    box[0] >= column[0] - 45 && box[2] <= column[2] + 45;
+  return inColumn(figure.bbox, left) && figure.bbox[1] >= left[3] - 10 &&
+    inColumn(table.bbox, right) && table.bbox[3] <= right[1] + 10 && right[1] - table.bbox[3] <= 100;
+}
+
 function isFloatingIntervening(b: SourceBlock): boolean {
   if (b.type === 'figure_caption' || b.type === 'table') return true;
   if (b.type === 'footnote' && (!b.bbox || b.bbox[1] >= 700)) return true;
@@ -1096,21 +1051,7 @@ export function restructureDocumentBlocks(
   const running = options.runningBlocks ?? new Set<SourceBlock>();
   const refsStartIdx = findRealReferencesStart(blocks);
 
-  // Pre-scan pages that carry at least one substantive figure caption (for Tier-2 plot-tag filtering)
-  const pagesWithSubstantiveCaption = new Set<number>();
-  for (const b of blocks) {
-    if (b.type !== 'figure_caption') continue;
-    if (running.has(b) || b.role === 'running') continue;
-    const lines = b.src.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const hasSubstantive = lines.some((l) => {
-      if (FIGURE_CAPTION_HEAD_RE.test(l) || TABLE_CAPTION_HEAD_RE.test(l)) return true;
-      if (isFigureSublabelLine(l) || l.length < 24) return false;
-      const wordCount = l.split(/\s+/).filter((w) => /[A-Za-z]{2,}/.test(w)).length;
-      const cjkCount = (l.match(/[\u4e00-\u9fff]/g) ?? []).length;
-      return wordCount >= 2 || cjkCount >= 6;
-    });
-    if (hasSubstantive) pagesWithSubstantiveCaption.add(b.page);
-  }
+  const figureEdits = planFigureCleanup(blocks, running, refsStartIdx);
 
   // =========================================================================
   // Stage 1: Metadata Extraction, Line-Level Footnote Stripping & Noise Drop
@@ -1195,19 +1136,18 @@ export function restructureDocumentBlocks(
       continue;
     }
 
-    // Clean figure_caption blocks (remove orphan panel labels and strip glued leading/trailing labels)
-    if (b.type === 'figure_caption') {
+    const figureEdit = figureEdits.get(b);
+    if (figureEdit === '') {
+      droppedCaptionNoise++;
+      pendingStrip = true;
+      continue;
+    }
+    if (b.type === 'figure_caption' || figureEdit !== undefined) {
       if (isRun) {
         pendingStrip = true;
         continue;
       }
-      const cleaned = cleanFigureCaptionText(b.src, pagesWithSubstantiveCaption.has(b.page));
-      if (!cleaned) {
-        droppedCaptionNoise++;
-        pendingStrip = true;
-        continue;
-      }
-      const updatedCap: SourceBlock = cleaned !== text ? { ...b, src: cleaned } : b;
+      const updatedCap: SourceBlock = figureEdit ? { ...b, src: figureEdit } : b;
       stage1.push({ block: updatedCap, hadInterveningStrip: pendingStrip });
       pendingStrip = false;
       continue;
@@ -1626,7 +1566,7 @@ export function restructureDocumentBlocks(
   for (let i = 0; i < stage2.length; i++) {
     if (absorbedCaptionIndices.has(i)) continue;
     const startBlock = stage2[i].block;
-    if (startBlock.role === 'reference') continue;
+    if (startBlock.role) continue;
     if (startBlock.type !== 'figure_caption') continue;
     if (!FIGURE_CAPTION_HEAD_RE.test(startBlock.src.trim())) continue;
 
@@ -1637,7 +1577,7 @@ export function restructureDocumentBlocks(
     for (let j = i + 1; j < stage2.length; j++) {
       if (absorbedCaptionIndices.has(j)) continue;
       const cand = stage2[j].block;
-      if (cand.role === 'reference') break;
+      if (cand.role === 'reference' || (cand.type === 'figure_caption' && cand.role)) break;
       if (cand.page > cur.page + 1) break;
 
       if (cand.type !== 'figure_caption') {
@@ -1762,7 +1702,8 @@ export function restructureDocumentBlocks(
 
       if (next.type !== 'text' || next.role) break;
 
-      if (skipped.some(b => b.type === 'table')) break;
+      if (skipped.some(b => b.type === 'table') &&
+          !continuesAcrossColumnFloats(lastFragment, next, skipped)) break;
       const crossPage = next.page === lastFragment.page + 1;
       const samePageAllowed =
         next.page === lastFragment.page &&

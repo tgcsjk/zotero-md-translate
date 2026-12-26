@@ -1,3 +1,5 @@
+import { scanHtmlTables } from './htmlTable.js';
+
 export interface MathSpan {
   index: number;
   kind: 'inline' | 'block';
@@ -196,6 +198,32 @@ function scanInlineMathInSegment(
  * so 0-based `span.index` aligns 1:1 with `data-zmt-math-index` in the preview DOM.
  */
 export function scanMarkdownMathSpans(markdown: string): MathSpan[] {
+  const runs = scanHtmlTables(markdown);
+  if (!runs.size) return scanOutsideTables(markdown);
+  // A dollar sign in an attribute is invisible. An unmatched one in a cell
+  // must not consume the next cell's delimiter or shift its repair index.
+  const spans: MathSpan[] = [];
+  let cursor = 0;
+  const appendProse = (end: number) => {
+    if (end <= cursor) return;
+    for (const span of scanOutsideTables(markdown.slice(cursor, end))) {
+      spans.push({ ...span, index: spans.length, start: cursor + span.start, end: cursor + span.end });
+    }
+  };
+  for (const run of runs.values()) {
+    for (const table of run.tables) {
+      appendProse(table.start);
+      for (const { text } of table.tokens) {
+        if (text) scanInlineMathInSegment(markdown, text.start, text.end, spans);
+      }
+      cursor = table.end;
+    }
+  }
+  appendProse(markdown.length);
+  return spans;
+}
+
+function scanOutsideTables(markdown: string): MathSpan[] {
   const spans: MathSpan[] = [];
   if (!markdown) return spans;
 

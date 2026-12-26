@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "ZMT isolated integration tests",
+  "version": "1.0.0",
+  "description": "Opt-in test harness for an ephemeral profile",
+  "author": "Local",
+  "applications": {
+    "zotero": {
+      "id": "zmt-smoke@local.dev",
+      "update_url": "https://example.invalid/check.json",
+      "strict_min_version": "6.999",
+      "strict_max_version": "10.*"
+    }
+  }
+}
