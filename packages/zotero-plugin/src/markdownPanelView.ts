@@ -531,7 +531,7 @@ function formatTimeNow(): string {
 
 export class MarkdownPanelView {
   private readonly hostEl: HTMLElement;
-  private readonly ownerDoc: Document;
+  private ownerDoc: Document;
   private readonly shadow: ShadowRoot;
   private readonly callbacks: PanelViewCallbacks;
 
@@ -918,12 +918,28 @@ export class MarkdownPanelView {
       const rootAttr = this.ownerDoc.documentElement.getAttribute('data-theme');
       const win = this.ownerDoc.defaultView;
       const prefersDark = Boolean(win?.matchMedia?.('(prefers-color-scheme: dark)').matches);
-      if (rootAttr === 'dark' || prefersDark) {
-        this.rootEl.classList.add('zmt-dark');
-      }
+      this.rootEl.classList.toggle('zmt-dark', rootAttr === 'dark' || prefersDark);
     } catch {
       // ignore
     }
+  }
+
+  // Preserve the shadow tree, search cursors, progress and callbacks. Document-level
+  // keyboard/clipboard listeners and live selection ranges belong to the old window.
+  public prepareWindowMove(): () => void {
+    const position = this.readingPosition();
+    const scroll = this.contentEl.scrollTop;
+    this.hideContextMenu();
+    for (const cleanup of this.cleanupContextListeners.splice(0)) cleanup();
+    return () => {
+      this.ownerDoc = this.hostEl.ownerDocument;
+      ensureGlobalFontStyles(this.ownerDoc);
+      this.attachContextMenuHandlers();
+      this.attachCopyShortcutHandlers();
+      this.syncDarkThemeHint();
+      if (position) this.restoreReadingPosition(position);
+      else this.contentEl.scrollTop = scroll;
+    };
   }
 
   private el(tag: string, className = '', text?: string): HTMLElement {

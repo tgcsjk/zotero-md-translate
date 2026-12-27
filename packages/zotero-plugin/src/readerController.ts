@@ -66,6 +66,26 @@ import type { ZoteroItemLike, ZoteroReaderLike } from './zoteroTypes';
 
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 
+// A reader can change its host tab ID without changing its document (Zotero 11).
+// Keep the first ID as our session key so pending callbacks still address the same view.
+interface ReaderContext extends ZoteroReaderLike {
+  readonly host: ZoteroReaderLike;
+}
+
+interface TrackedReader {
+  reader: ReaderContext;
+  hostTabID: string;
+  itemID: number;
+  owner?: Window;
+  detach(): void;
+}
+
+interface LibraryMenuContext {
+  menuElem?: Element;
+  items?: ZoteroItemLike[];
+  setVisible?(visible: boolean): void;
+}
+
 interface LoadedDocument {
   doc: ZmtDocument;
   filePath: string;
@@ -104,12 +124,12 @@ export class ReaderController {
   private readonly prompts = new Map<string, { itemID: number; prompt: string; base: import('./attachmentStore').Revision; info: import('./markdownPanelView').AgentPromptReadyInfo }>();
   private readonly mouseUpCleanups = new Map<string, () => void>();
   private readonly selectionDocs = new Map<string, Document>();
-  private readonly readers = new Map<string, { reader: ZoteroReaderLike; itemID: number; owner?: Window; detach: () => void }>();
+  private readonly readers = new Map<string, TrackedReader>();
   private readonly panelLoads = new Map<string, object>();
   private tabObserver?: string;
   private disposed = false;
   private readonly toolbarMenuCleanups = new Map<string, () => void>();
-  private readonly agentWatchers = new Map<string, () => void>();
+  private readonly agentWatchers = new Map<string, (newOwner?: Window) => void>();
   private readonly menuIDs: string[] = [];
 
   private toolbarListener?: (event: Record<string, unknown>) => void;
@@ -226,6 +246,11 @@ export class ReaderController {
     return cached;
   }
 
+  private readerWindow(tabID: string): Window | undefined {
+    // getMainWindow() can prefer a library in a different window on Zotero 11.
+    return this.readers.get(tabID)?.owner ?? Zotero.getMainWindow();
+  }
+
   private openFile(tabID: string): void {
     const cached = this.currentDocument(tabID);
     if (!cached?.filePath) return;
@@ -256,7 +281,7 @@ export class ReaderController {
       this.splitManager.showNotice(reader.tabID, '任务已失效，请重新生成提示词。');
       return;
     }
-    const copied = await writeTextToClipboard(task.prompt, Zotero.getMainWindow()?.document);
+    const copied = await writeTextToClipboard(task.prompt, this.readerWindow(reader.tabID)?.document);
     if (this.prompts.get(reader.tabID) !== task) return;
     this.splitManager.showAgentPromptReady(reader.tabID, { ...task.info, copied });
     this.splitManager.showNotice(reader.tabID, copied ? '已重新复制本次提示词' : '复制未成功，请重试。');
@@ -385,7 +410,7 @@ export class ReaderController {
   private recoverEdits(tabID: string, text: string, msg: string): void {
     this.splitManager.showNotice(tabID, msg, {
       tone: 'warn', actionLabel: '复制结果', durationMs: 60000,
-      onAction: () => { void writeTextToClipboard(text, Zotero.getMainWindow()?.document); },
+      onAction: () => { void writeTextToClipboard(text, this.readerWindow(tabID)?.document); },
     });
   }
 
@@ -476,7 +501,7 @@ export class ReaderController {
         return false;
       }
       const polishCount = fallbackPolishIds.size;
-      if (polishCount && !Zotero.getMainWindow()?.confirm(
+      if (polishCount && !this.readerWindow(tabID)?.confirm(
         `所选 ${uniqueIds.length} 段中，有 ${polishCount} 段未找到可信原文，只能润色现有译文。其余段落按原文重译。是否继续并一起保存？`
       )) return false;
       const translator = this.createTranslator(cfg);
@@ -824,46 +849,79 @@ export class ReaderController {
     this.splitManager.close(tabID);
   }
 
-  // ReaderWindow has no tabID. Keep our key local and leave the host object untouched.
-  private readonly detached = new WeakMap<ZoteroReaderLike, ZoteroReaderLike>();
+  // Key by reader identity. Two windows can show the same attachment independently.
+  private readonly contexts = new WeakMap<ZoteroReaderLike, ReaderContext>();
   private windowCounter = 0;
 
-  private readerContext(reader: ZoteroReaderLike): ZoteroReaderLike {
-    if (reader.tabID) return reader;
-    const current = this.detached.get(reader);
+  private readerContext(reader: ZoteroReaderLike): ReaderContext {
+    const current = this.contexts.get(reader);
     if (current) return current;
-    const context: ZoteroReaderLike = {
-      tabID: 'zmt-window-' + (++this.windowCounter),
+    const existing = this.readers.get(reader.tabID);
+    // Legacy ReaderWindow has no tabID. An old ID can also be reused after a move.
+    const context: ReaderContext = {
+      host: reader,
+      tabID: reader.tabID && (!existing || existing.hostTabID === reader.tabID)
+        ? reader.tabID : 'zmt-window-' + (++this.windowCounter),
       get itemID() { return reader.itemID; },
       get _iframe() { return reader._iframe; },
       get _iframeWindow() { return reader._iframeWindow; },
       get _internalReader() { return reader._internalReader; },
       navigate: location => reader.navigate(location),
     };
-    this.detached.set(reader, context);
+    this.contexts.set(reader, context);
+    this.contexts.set(context, context);
     return context;
   }
 
   private findReader(id: string): ZoteroReaderLike | undefined {
-    return id.startsWith('zmt-window-') ? this.readers.get(id)?.reader : Zotero.Reader.getByTabID(id);
+    const entry = this.readers.get(id);
+    if (!entry) return id.startsWith('zmt-window-') ? undefined : Zotero.Reader.getByTabID(id);
+    const { reader } = entry;
+    if (reader.itemID !== entry.itemID) return;
+    if (reader.host.tabID && Zotero.Reader.getByTabID(reader.host.tabID) !== reader.host) return;
+    return reader;
   }
 
-  private trackReader(reader: ZoteroReaderLike): void {
+  private trackReader(raw: ZoteroReaderLike): void {
+    const reader = this.readerContext(raw);
     const tabID = reader.tabID;
+    const hostTabID = reader.host.tabID;
     const previous = this.readers.get(tabID);
     const owner = reader._iframe?.ownerDocument?.defaultView ?? undefined;
-    // Zotero may reuse the same reader object; keep the previous item ID by value.
-    if (previous?.reader === reader && previous.owner === owner && previous.itemID === reader.itemID) return;
-    if (previous && previous.itemID !== reader.itemID) this.disposeReader(tabID);
+    const same = previous?.reader === reader && previous.itemID === reader.itemID;
+    if (same && previous.owner === owner && previous.hostTabID === hostTabID) return;
+    if (previous && !same) this.disposeReader(tabID);
     else previous?.detach();
     const unload = () => {
-      if (this.readers.get(tabID)?.reader === reader) this.disposeReader(tabID);
+      if (this.readers.get(tabID)?.detach === detach) this.releaseOrMove(tabID);
     };
+    const detach = () => owner?.removeEventListener('unload', unload);
     owner?.addEventListener('unload', unload, { once: true });
-    this.readers.set(tabID, { reader, itemID: reader.itemID, owner, detach: () => owner?.removeEventListener('unload', unload) });
+    this.readers.set(tabID, { reader, hostTabID, itemID: reader.itemID, owner, detach });
+    if (same && owner) {
+      // swapFrameLoaders retains the inner toolbar, but replaces the outer browser.
+      this.selectionDocs.delete(tabID);
+      this.attachSelectionListener(reader);
+      this.agentWatchers.get(tabID)?.(owner);
+      if (this.splitManager.isOpen(tabID)) this.splitManager.open(reader);
+    }
+  }
+
+  // Source-window unload or close can arrive before the destination select event.
+  private releaseOrMove(tabID: string): void {
+    const entry = this.readers.get(tabID);
+    if (!entry) return;
+    const { host } = entry.reader;
+    if (host.tabID && host.tabID !== entry.hostTabID && host.itemID === entry.itemID &&
+        Zotero.Reader.getByTabID(host.tabID) === host && host._iframe?.ownerDocument?.defaultView) {
+      this.trackReader(entry.reader);
+      return;
+    }
+    this.disposeReader(tabID);
   }
 
   private beginLoad(reader: ZoteroReaderLike): () => boolean {
+    reader = this.readerContext(reader);
     this.trackReader(reader);
     const { tabID, itemID } = reader;
     const token = {};
@@ -887,7 +945,7 @@ export class ReaderController {
 
   public disposeWindow(window: Window): void {
     for (const [id, entry] of this.readers) {
-      if (entry.owner === window) this.disposeReader(id);
+      if (entry.owner === window) this.releaseOrMove(id);
     }
   }
 
@@ -899,10 +957,17 @@ export class ReaderController {
         if (type !== 'tab') return;
         for (const raw of ids) {
           const id = String(raw);
-          if (event === 'close') this.disposeReader(id);
+          if (event === 'close') {
+            for (const [key, entry] of this.readers) {
+              if (entry.hostTabID === id) this.releaseOrMove(key);
+            }
+          }
           if (event === 'select') {
-            const reader = Zotero.Reader.getByTabID(id);
-            if (reader) this.attachSelectionListener(reader);
+            const host = Zotero.Reader.getByTabID(id);
+            if (!host) continue;
+            const reader = this.readerContext(host);
+            this.trackReader(reader);
+            this.attachSelectionListener(reader);
           }
         }
       },
@@ -922,16 +987,14 @@ export class ReaderController {
           menus: [
             {
               menuType: 'menuitem',
-              onShowing: (_event: unknown, context: { setVisible?: (v: boolean) => void }) => {
-                context.setVisible?.(true);
+              onShowing: (_event: unknown, context: LibraryMenuContext) => {
+                context.menuElem?.setAttribute('label', '打开 / 生成 MD 译文（分屏）');
+                context.setVisible?.(Boolean(context.items?.length));
               },
-              onCreated: (el: HTMLElement) => {
-                el.setAttribute('label', '打开 / 生成 MD 译文（分屏）');
-              },
-              onCommand: async (_event: unknown, context: { items?: ZoteroItemLike[] }) => {
-                const item = context.items?.[0] ?? Zotero.Items.getSelectedItems?.()?.[0];
+              onCommand: async (_event: unknown, context: LibraryMenuContext) => {
+                const item = context.items?.[0];
                 if (!item) return;
-                await this.openForItem(item);
+                await this.openForItem(item, context.menuElem?.ownerDocument.defaultView ?? undefined);
               },
             },
           ],
@@ -1007,8 +1070,9 @@ export class ReaderController {
     targetPaths: { outputPath: string; sidecarPath: string },
     baselineMtime: number
   ): void {
+    reader = this.readerContext(reader);
     this.clearAgentWatcher(reader.tabID);
-    const win = reader._iframe?.ownerDocument?.defaultView ?? Zotero.getMainWindow();
+    let win = reader._iframe?.ownerDocument?.defaultView ?? Zotero.getMainWindow();
     if (!win || typeof win.addEventListener !== 'function') return;
 
     let alive = true;
@@ -1034,13 +1098,15 @@ export class ReaderController {
     };
 
     win.addEventListener('focus', onFocus);
-    this.agentWatchers.set(reader.tabID, () => {
-      alive = false;
+    this.agentWatchers.set(reader.tabID, (newOwner) => {
       try {
-        win.removeEventListener('focus', onFocus);
+        win?.removeEventListener('focus', onFocus);
       } catch {
         // ignore closed window
       }
+      win = newOwner;
+      alive = !!win;
+      win?.addEventListener('focus', onFocus);
     });
   }
 
@@ -1475,11 +1541,11 @@ export class ReaderController {
     }
   }
 
-  public async openForItem(item: ZoteroItemLike): Promise<void> {
+  public async openForItem(item: ZoteroItemLike, owner?: Window): Promise<void> {
     const pdfItem = await resolvePdfItem(item);
-    if (!pdfItem) return;
-    const reader = await Zotero.Reader.open(pdfItem.id);
-    if (reader) {
+    if (!pdfItem || owner?.closed) return;
+    const reader = await Zotero.Reader.open(pdfItem.id, undefined, owner ? { window: owner } : undefined);
+    if (reader?.itemID === pdfItem.id) {
       await this.openOrTranslateForReader(reader, false);
     }
   }
@@ -1745,7 +1811,7 @@ export class ReaderController {
       if (abortController.signal.aborted) return false;
 
       if (!this.splitManager.isOpen(reader.tabID)) return false;
-      const copied = await writeTextToClipboard(prompt, Zotero.getMainWindow()?.document);
+      const copied = await writeTextToClipboard(prompt, this.readerWindow(reader.tabID)?.document);
       if (abortController.signal.aborted || !this.splitManager.isOpen(reader.tabID)) return false;
       const skippedCoverSummary =
         pkg.skippedCoverPages.length > 0

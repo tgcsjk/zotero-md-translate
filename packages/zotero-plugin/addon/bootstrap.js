@@ -35,7 +35,14 @@ async function startup({ id, version, rootURI }) {
   }
 
   try {
-    Services.scriptloader.loadSubScript(rootURI + "content/scripts/main.js");
+    // Only load the bundled entry point from this add-on's own root.
+    const entry = rootURI + "content/scripts/main.js";
+    const loader = Services.scriptloader;
+    if (typeof loader.loadSubScriptWithOptions === "function") {
+      loader.loadSubScriptWithOptions(entry, { target: globalThis, allowUnsafeURL: true });
+    } else {
+      loader.loadSubScript(entry, globalThis);
+    }
     if (Zotero.ZoteroMdTranslate && typeof Zotero.ZoteroMdTranslate.startup === "function") {
       await Zotero.ZoteroMdTranslate.startup({ id, version, rootURI });
       zmtInitialized = true;

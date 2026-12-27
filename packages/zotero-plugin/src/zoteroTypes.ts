@@ -106,6 +106,7 @@ export interface ZoteroGlobal {
   isWin?: boolean;
   debug(message: string): void;
   logError(err: unknown): void;
+  Utilities?: { Internal?: { openPreferences?(paneID?: string): void } };
   getMainWindows(): Window[];
   getMainWindow(): Window | undefined;
   getTempDirectory(): { path: string };
@@ -240,7 +241,8 @@ declare global {
       confirmCheck(parent: Window | null, title: string, text: string, checkLabel: string, check: { value: boolean }): boolean;
     };
     scriptloader: { loadSubScript(uri: string, target?: object): void };
-    wm?: { getMostRecentWindow(type?: string): Window | null };
+    wm?: { getMostRecentWindow(type?: string | null): Window | null };
+    focus?: { activeWindow: Window | null };
     prefs?: { savePrefFile(file: null): void };
   };
   const IOUtils: {

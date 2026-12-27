@@ -452,7 +452,7 @@ function isAtNodeEdge(container: Node, offset: number, boundary: Node, side: 'st
 
 /**
  * Safely retrieves a non-collapsed selection Range inside `contentEl`,
- * handling Shadow DOM differences across Zotero 7–10 / Gecko versions.
+ * handling Shadow DOM differences across Zotero 7–11 / Gecko versions.
  */
 export function getSelectionRangeInContent(
   shadow: ShadowRoot,

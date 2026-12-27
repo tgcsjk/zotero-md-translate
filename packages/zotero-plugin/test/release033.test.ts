@@ -3,7 +3,7 @@ import { LocalServer } from '../src/localServer';
 import { MarkdownPanelView } from '../src/markdownPanelView';
 import { ReaderController } from '../src/readerController';
 import { getPluginConfig, PREF_PREFIX, safeDiagnostic } from '../src/prefs';
-import '../src/prefsPane';
+import { loadAndBind } from '../src/prefsPane';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -25,7 +25,7 @@ function setupPrefs() {
     'zmt-llm-base-url': url, 'zmt-llm-api-key': key, 'zmt-llm-model': model, 'zmt-llm-provider': provider,
     'zmt-prefs-root': { dataset: {}, querySelectorAll: () => [url,key,model,provider] },
   };
-  const init = () => (globalThis as any).ZMT_Preferences.init({ getElementById: (name: string) => elements[name] });
+  const init = () => loadAndBind({ getElementById: (name: string) => elements[name] } as Document);
   init();
   return { store, url, key, provider, init };
 }
@@ -68,10 +68,10 @@ function setupApi() {
   const create = vi.fn();
   vi.stubGlobal('Zotero', {
     Server: { Endpoints: endpoints }, Prefs: { get: (name: string) => name.endsWith('parserProvider') ? 'pdfjs' : undefined },
-    Reader: { _readers: [reader], open: async () => reader },
+    Reader: { _readers: [reader], getByTabID: (id: string) => id === reader.tabID ? reader : undefined, open: async () => reader },
     Libraries: { userLibraryID: 1 }, Items: { getAsync: async () => pdf },
     Search: class { addCondition() {} async search() { return []; } },
-    getMainWindow: () => ({ confirm: () => true }),
+    getMainWindow: () => ({ Zotero_Tabs: { selectedID: reader.tabID }, confirm: () => true }),
     Attachments: { importFromFile: create },
   });
   vi.stubGlobal('IOUtils', { read, exists: async () => true });

@@ -140,7 +140,7 @@ interface LocatorDeps {
 }
 
 /**
- * Four-tier PDF paragraph locator for Zotero 7–10:
+ * Four-tier PDF paragraph locator for Zotero 7–11:
  * - Tier 1: Direct norm1000 bbox -> real viewBox/viewport conversion -> smooth scroll + temporary highlight
  * - Tier 2: Missing bbox -> match block `src` against target page's PDF.js textContent spans
  * - Tier 3: Missing bbox & default page 0 -> scan first N pages for high-confidence match

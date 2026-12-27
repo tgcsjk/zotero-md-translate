@@ -42,9 +42,11 @@ def check_js(script):
     require(result.returncode == 0, f"Syntax check failed for {area} {script.name}")
 
 
-def prepare(config, xpi, sha):
+def prepare(config, xpi, sha, script="bootstrap.js"):
     profile = Path(config["profile"])
     prefs = {
+        "extensions.zoteroWinWordIntegration.skipInstallation": True,
+        "extensions.zoteroOpenOfficeIntegration.skipInstallation": True,
         "extensions.zoteroWinWordIntegration.version": "9.0.6.SOURCE",
         "extensions.zoteroWinWordIntegration.lastAttemptedVersion": "9.0.6.SOURCE",
         "extensions.zoteroOpenOfficeIntegration.lastAttemptedVersion": "9.0.2.SOURCE",
@@ -74,8 +76,16 @@ def prepare(config, xpi, sha):
     with ZipFile(extensions / "zmt-smoke@local.dev.xpi", "x") as helper:
         helper.writestr("manifest.json", manifest)
         helper.writestr("bootstrap.js", "const zmtRun = " + json.dumps(config) + ";\n" +
-                        (HERE / "bootstrap.js").read_text(encoding="utf-8"))
+                        (HERE / script).read_text(encoding="utf-8"))
     return installed
+
+
+def launch(exe, profile, data, temp):
+    env = dict(os.environ, TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp), MOZ_NO_REMOTE="1")
+    return subprocess.Popen(
+        [exe, "-no-remote", "-headless", "-offline", "-profile", profile, "-datadir", data],
+        cwd=temp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def run_host(args, work, xpi, result):
@@ -97,11 +107,7 @@ def run_host(args, work, xpi, result):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             result["stage"] = "launch isolated Zotero"
-            env = dict(os.environ, TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp), MOZ_NO_REMOTE="1")
-            process = subprocess.Popen(
-                [exe, "-no-remote", "-headless", "-offline", "-profile", profile, "-datadir", data],
-                cwd=temp, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            process = launch(exe, profile, data, temp)
             result["stage"] = "wait for Zotero smoke report"
             try:
                 process.wait(timeout=args.timeout)

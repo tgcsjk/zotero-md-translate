@@ -1,6 +1,6 @@
 # 外部 Agent、Markdown 与本地接口
 
-适用于 Zotero MD Translate v0.3.7，文件协议仍为 `zt-meta:v1`。面板的搜索、公式序号和返回位置都只存在于当前窗口，不写入文件或接口。
+适用于 Zotero MD Translate v0.4.0，文件协议仍为 `zt-meta:v1`。面板的搜索、公式序号和返回位置都只存在于当前窗口，不写入文件或接口。
 
 | 目标 | 推荐入口 | 处理方 |
 |---|---|---|
@@ -204,7 +204,7 @@ node packages/cli/dist/zmt.mjs import draft.zh.md --item-key ABCD1234 --no-open
 
 ### 目标与写入语义
 
-- `itemKey` 按用户库查找，优先于 `pdfPath`。如果 Key 无效，不会继续尝试路径。同一条目有多份 PDF 时，优先传目标附件的 `pdfItemKey` 作为 `itemKey`。提取和翻译省略目标时会尝试当前阅读器，导入需要明确目标。
+- `itemKey` 按用户库查找，优先于 `pdfPath`。如果 Key 无效，不会继续尝试路径。同一条目有多份 PDF 时，优先传目标附件的 `pdfItemKey` 作为 `itemKey`。提取和翻译省略目标时使用当前阅读窗口中选中的 PDF。若选中的是文献库、笔记或无法确认当前 PDF，状态接口返回 `activePaper: null`，省略目标的提取和翻译请求返回 HTTP 400。导入需要明确目标。
 - `pdfjs` 需要目标在阅读器打开。GET 提取只能使用已入库或当前打开的 PDF。POST 使用 MinerU 可在授权后读取库外 PDF。导入、翻译要新建 PDF 附件时显式传 `createIfMissing: true`。
 - 库外 PDF 要求本地令牌鉴权通过或用户在 Zotero 确认。检查扩展名、文件类型、PDF 头和 512 MiB 上限。使用远程解析器还会提交 PDF。
 - `force` 只控制翻译后的附件替换。`false` 或省略仍会翻译，结果另存。`true` 允许替换已有译文。`refreshParse` 单独控制解析缓存，GET 查询可用 `refreshParse=true`。

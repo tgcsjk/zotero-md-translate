@@ -248,11 +248,12 @@ async function requestViaFetch(
   }
 
   const rawSignal = init?.signal;
-  const nativeSignalCtor = useMainWinFetch ? mainWin?.AbortSignal : globalThis.AbortSignal;
-  const isNativeSignal = Boolean(
-    rawSignal &&
-      typeof nativeSignalCtor === 'function' &&
-      rawSignal instanceof nativeSignalCtor
+  // The plugin sandbox can expose fetch without exposing AbortSignal.
+  // A native signal created by the host window must still reach Gecko's fetch,
+  // otherwise a timeout only stops the caller and the request can be retried.
+  const isNativeSignal = rawSignal && (
+    (typeof globalThis.AbortSignal === 'function' && rawSignal instanceof globalThis.AbortSignal) ||
+    (typeof mainWin?.AbortSignal === 'function' && rawSignal instanceof mainWin.AbortSignal)
   );
 
   if (rawSignal?.aborted) {
@@ -282,7 +283,7 @@ async function requestViaFetch(
 }
 
 /**
- * Unified HTTP adapter for Zotero 7-10:
+ * Unified HTTP adapter for Zotero 7-11:
  * - PUT binary uploads (e.g. Aliyun OSS presigned URLs): use fetch first to avoid
  *   injected headers breaking signatures; fall back to Zotero.HTTP.request on network error.
  * - GET/POST/etc. (MinerU API, CDN ZIP downloads, LLM APIs): use privileged

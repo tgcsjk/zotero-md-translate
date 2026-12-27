@@ -2,12 +2,18 @@
 
 [![Zotero 中文社区 · 已收录](https://zotero-chinese.com/badges/listed.svg)](https://zotero-chinese.com/plugins/)
 
-面向 **Zotero 7–10**（已在 Windows 版 Zotero 10.0.11 实测验证）的 PDF 全文翻译插件与 CLI / AI Agent 配套工具。  
+面向 **Zotero 7–11** 的 PDF 全文翻译插件与 CLI / AI Agent 配套工具。
 在 Zotero 阅读器内一键将学术论文 PDF 解析并翻译为**单文件 Markdown（`.zh.md`）附件**，支持左右分屏对照阅读、公式渲染、**公式无乱码复制**、原文与译文双向定位以及外部 AI Agent 互通。
 
-[**v0.3.7 下载与更新说明**](https://github.com/tgcsjk/zotero-md-translate/releases/tag/v0.3.7) · [使用与排错](docs/USER_GUIDE.md) · [Agent 协议](AGENT_PROTOCOL.md) · [开发与回归](docs/DEVELOPMENT.md)
+[**v0.4.0 下载与更新说明**](https://github.com/tgcsjk/zotero-md-translate/releases/tag/v0.4.0) · [使用与排错](docs/USER_GUIDE.md) · [Agent 协议](AGENT_PROTOCOL.md) · [开发与回归](docs/DEVELOPMENT.md)
 
 ---
+
+## v0.4.0 兼容性更新
+
+- 同一份 XPI 支持 Zotero 7–10 的独立阅读窗口和 Zotero 11 的多主窗口。把已加载的 PDF 标签拖到另一窗口时，译文分屏、搜索位置和进行中的翻译随标签移动。
+- 本地接口跟随当前阅读窗口。选中文献库、笔记或未加载的标签时，请先选中 PDF，或用附件 Key 指定目标，避免处理后台论文。
+- 保留原有插件 ID、设置、译文格式和文末笔记。升级与测试范围见[开发与回归](docs/DEVELOPMENT.md)。
 
 ## 为什么选择 PDF → Markdown？（告别公式乱码与排版崩坏）
 
@@ -224,7 +230,7 @@ node packages/cli/dist/zmt.mjs import paper.zh.md --item-key ABCD1234
 本项目采用 pnpm monorepo 管理：
 
 - `packages/core`：PDF 解析器（MinerU / PDF.js 分块）、内容筛选与分批翻译、单文件 Markdown 编解码与段落对齐算法
-- `packages/zotero-plugin`：Zotero 7–10 插件主体（阅读器分屏面板、Shadow DOM 渲染、本地缓存、设置面板与本地 HTTP 服务）
+- `packages/zotero-plugin`：Zotero 7–11 插件主体（阅读器分屏面板、Shadow DOM 渲染、本地缓存、设置面板与本地 HTTP 服务）
 - `packages/cli`：面向命令行与外部 AI Agent 的 `zmt` 工具
 
 常用开发命令（首次克隆后请先构建再执行类型检查与测试）：

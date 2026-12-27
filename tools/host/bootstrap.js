@@ -39,6 +39,8 @@ async function runChecks() {
     await pass('XPI startup and status');
     if ((await invoke('translate',{force:'false'}))[0] !== 400) throw Error('invalid boolean');
     await pass('invalid flags rejected');
+    const mainWindow = Zotero.getMainWindow();
+    const libraryTabID = mainWindow.Zotero_Tabs.selectedID;
     const pdf = await Zotero.Attachments.importFromFile({ file: PathUtils.join(dir,'fixture.pdf'), libraryID: Zotero.Libraries.userLibraryID, contentType: 'application/pdf' });
     const reader = await Zotero.Reader.open(pdf.id);
     await delay(1700);
@@ -64,6 +66,37 @@ async function runChecks() {
 
     const root=view.shadow;
     const assert=(ok,msg)=>{if(!ok)throw Error(msg)};
+    if (Zotero.MenuManager?.registerMenu) {
+      // Populate a fresh XUL popup through Zotero's menu manager. Intercept
+      // only the final command so the next test starts on the same tab.
+      const popup = mainWindow.document.createXULElement('menupopup');
+      const originalOpen = ctl.openForItem;
+      const commands = [];
+      const counts = report.menu = {commands:0, events:0, contextCalls:0};
+      mainWindow.document.documentElement.appendChild(popup);
+      try {
+        ctl.openForItem = async (item, owner) => commands.push({item, owner});
+        Zotero.MenuManager.updateMenuPopup(popup, 'main/library/item', {
+          event:new mainWindow.Event('popupshowing'), skipGrouping:true,
+          getContext:() => { counts.contextCalls++; return {items:[pdf]}; },
+        });
+        const entries = [...popup.querySelectorAll('menuitem')].filter(item =>
+          item.getAttribute('label')?.includes('MD 译文') && !item.hidden);
+        assert(entries.length === 1, 'library menu missing or duplicated');
+        // Native chrome listeners reject untrusted dispatchEvent('command').
+        entries[0].addEventListener('command', () => counts.events++, {capture:true, wantsUntrusted:true});
+        entries[0].doCommand();
+        await delay(550);
+        counts.commands = commands.length;
+        assert(commands.length === 1, 'unexpected number of menu commands');
+        assert(commands[0].item.id === pdf.id, 'menu ignored selected item');
+        assert(commands[0].owner === mainWindow, 'menu ignored window context');
+      } finally {
+        ctl.openForItem = originalOpen;
+        popup.remove();
+      }
+      await pass('Zotero library popup label and command use the supplied item and window');
+    }
     const badge = root.querySelector('.zmt-meta-badge');
     assert(badge.textContent.includes('正式译文') && badge.title.includes(PathUtils.filename(path)) &&
       badge.title.includes(pdf.key) && badge.title.includes('fixture.pdf') &&
@@ -249,6 +282,10 @@ async function runChecks() {
     }
     report.requests = await counts();
     assert(timedOut && report.requests.slow === 2, 'first-byte timeout');
+    // The mock closes the slow connections after three seconds. Gecko must
+    // not replay an already cancelled POST when the peer disconnects.
+    await delay(3200);
+    assert((await counts()).slow === 2, 'late retry after timeout');
     await pass('first-byte timeout with one retry on loopback');
     {
       const adapter = ctl.createTranslator({llmProvider:'custom', llmBaseUrl:resource+'sse',
@@ -455,6 +492,11 @@ async function runChecks() {
     state.copies=writes.length;
     const afterNet=await counts();
     state.requests=Object.entries(afterNet).reduce((s,[k,v])=>s+v-(beforeNet[k]||0),0);
+    if (state.requests) {
+      // Only the fixture server's fixed route names and integer counters.
+      report.unexpectedRequests = Object.fromEntries(Object.entries(afterNet)
+        .map(([route, count]) => [route, count - (beforeNet[route] || 0)]).filter(([,change]) => change));
+    }
     const after=await IOUtils.stat(path);
     state.fileUnchanged=before.lastModified===after.lastModified && disk===await IOUtils.readUTF8(path);
     assert(state.fileUnchanged && !state.copies && !state.models && !state.commits && !state.pdf && !state.requests,'side effect '+JSON.stringify(state));
@@ -693,7 +735,6 @@ async function runChecks() {
     await pass('preserve unrelated external edits and reject the whole batch on target conflict');
 
     const agentWrites = [];
-    const mainWindow = Zotero.getMainWindow();
     Object.defineProperty(mainWindow.navigator,'clipboard',{ configurable:true, value:{ writeText: async text => agentWrites.push(text) } });
     const prepared = await ctl.prepareAndCopyAgentPrompt(reader);
     const task = ctl.prompts.get(reader.tabID);
@@ -768,7 +809,30 @@ async function runChecks() {
     }
     await pass('toolbar redraw and single menu');
 
-    const standalone=await Zotero.Reader.open(pdf.id,null,{openInWindow:true});
+    // Zotero 11 would reuse our existing tab for openInWindow. Open a reader-only
+    // main window the way Zotero itself does, keeping 7–10's ReaderWindow path.
+    const movableTabs = typeof tabs.moveToWindow === 'function';
+    const openIndependent = async item => {
+      const before = new Set(Zotero.getMainWindows());
+      if (movableTabs) {
+        const other = Zotero.openMainWindow({readerTabState:{itemID:item.id}});
+        assert(other && !before.has(other), 'expected a new test window');
+        await new Promise(resolve => other.addEventListener('load', resolve, {once:true}));
+        await other.ZoteroPane.loadedPromise;
+        const id = other.Zotero_Tabs.selectedID;
+        await other.Zotero_Tabs.getLoadPromise(id);
+        const opened = Zotero.Reader.getByTabID(id);
+        assert(opened?.itemID === item.id && opened._iframe?.ownerDocument.defaultView === other &&
+          !other.ZoteroPane.libraryView, 'wrong reader-only window');
+        return opened;
+      }
+      const opened = await Zotero.Reader.open(item.id,null,{openInWindow:true});
+      assert(opened?.itemID === item.id && !before.has(opened._iframe?.ownerDocument.defaultView),
+        'expected an independent reader window');
+      return opened;
+    };
+    assert(movableTabs === (parseInt(Zotero.version,10) >= 11), 'unexpected host window model');
+    const standalone=await openIndependent(pdf);
     const independent=ctl.readerContext(standalone);
     for(let j=0;j<80 && !ctl.toolbarMenuCleanups.has(independent.tabID);j++) await delay(75);
     if (independent.tabID===reader.tabID || !ctl.toolbarMenuCleanups.has(independent.tabID)) throw Error('detached window not isolated');
@@ -802,6 +866,8 @@ async function runChecks() {
     standalone.close();
     for(let j=0;j<50 && ctl.readers.has(independent.tabID);j++) await delay(70);
     if(ctl.readers.has(independent.tabID)||ctl.splitManager.sessions.has(independent.tabID)||!present())throw Error('detached state was retained');
+    for(let j=0;j<50 && !windowToClose.closed;j++) await delay(70);
+    assert(windowToClose.closed && !mainWindow.closed, 'test window was not closed in isolation');
     await pass('isolated detached window and resource disposal');
     const currentView = present().view;
     const sentinel = 'ML-summary-' + Date.now();
@@ -876,8 +942,141 @@ async function runChecks() {
         'sibling attachment mismatch');
     }
     assert(siblings[0].attachment.filePath !== siblings[1].attachment.filePath, 'shared translation');
-    for (const {tab} of siblings) tabs.close(tab.tabID);
     await pass('main and supplementary PDFs under one item retain separate translations across refresh');
+
+    const waitFor = async (test, message) => {
+      for (let i = 0; i < 120; i++) {
+        if (await test()) return;
+        await delay(60);
+      }
+      throw Error(message);
+    };
+    const activePaper = async () => {
+      const reply = await endpoint('status').init({method:'GET'});
+      assert(reply[0] === 200, 'status failed');
+      return JSON.parse(reply[2]).activePaper;
+    };
+    const selectPaper = async (owner, tab, item) => {
+      if (tab.tabID) owner.Zotero_Tabs.select(tab.tabID);
+      owner.focus();
+      await waitFor(async () => {
+        const current = await activePaper();
+        return current?.pdfItemKey === item.key && (!tab.tabID || current.tabID === tab.tabID);
+      }, 'wrong active PDF or window');
+    };
+    const [primary, supplement] = siblings;
+    await selectPaper(mainWindow, supplement.tab, supplement.item);
+    const implicit = await invoke('extract', {parser:'pdfjs'});
+    assert(implicit[0] === 200 && JSON.parse(implicit[2]).pdfPath === await supplement.item.getFilePathAsync(),
+      'implicit extraction ignored the selected tab');
+    const explicit = await invoke('extract', {parser:'pdfjs', itemKey:primary.item.key});
+    assert(explicit[0] === 200 && JSON.parse(explicit[2]).pdfPath === await primary.item.getFilePathAsync(),
+      'explicit extraction ignored the attachment key');
+    await pass('implicit extraction follows the selected PDF and explicit attachment keys take priority');
+    tabs.select(libraryTabID);
+    await waitFor(async () => tabs.selectedID === libraryTabID && (await activePaper()) === null, 'library has an active PDF');
+    // The endpoints must reject before starting a job, even though both PDFs are open.
+    const savedRun = ctl.runTranslationForReader;
+    let attempts = 0;
+    try {
+      ctl.runTranslationForReader = async () => { attempts++; return null; };
+      assert((await invoke('extract',{parser:'pdfjs'}))[0] === 400, 'implicit extract in library');
+      assert((await invoke('translate',{}))[0] === 400 && attempts === 0, 'implicit translate in library');
+      if (movableTabs) {
+        const secondLibrary = tabs.addLibraryTab(mainWindow.ZoteroPane.getNewLibraryTabData());
+        assert(secondLibrary && secondLibrary !== libraryTabID, 'expected a distinct library tab');
+        await tabs.getLoadPromise(secondLibrary);
+        assert(tabs.selectedID === secondLibrary && tabs.selectedIsLibrary &&
+          (await activePaper()) === null, 'another library tab has an active PDF');
+        assert((await invoke('extract',{parser:'pdfjs'}))[0] === 400 &&
+          (await invoke('translate',{}))[0] === 400 && attempts === 0, 'implicit request in second library');
+        tabs.select(libraryTabID);
+        tabs.close(secondLibrary);
+        await pass('second library tab has its own ID and cannot target a background reader');
+      }
+    } finally {
+      ctl.runTranslationForReader = savedRun;
+    }
+    await pass('library selection refuses implicit extraction and translation');
+    await selectPaper(mainWindow, primary.tab, primary.item);
+    const otherReader = await openIndependent(supplement.item);
+    const otherKey = ctl.readerContext(otherReader).tabID;
+    await waitFor(() => ctl.toolbarMenuCleanups.has(otherKey), 'independent toolbar');
+    const otherWindow = otherReader._iframe.ownerDocument.defaultView;
+    assert(otherWindow && otherWindow !== mainWindow && !otherWindow.closed, 'unsafe second window');
+    await selectPaper(otherWindow, otherReader, supplement.item);
+    const beforePrimary = await IOUtils.readUTF8(primary.attachment.filePath);
+    let activeTranslationRequests = 0;
+    ctl.createTranslator = () => ({translateBlocks:async items => {
+      activeTranslationRequests++;
+      return items.map(block => ({...block, translated:'supplement only'}));
+    }});
+    const translated = await invoke('translate', {force:true});
+    assert(translated[0] === 200 && JSON.parse(translated[2]).pdfItemKey === supplement.item.key &&
+      activeTranslationRequests === 1 && (await IOUtils.readUTF8(supplement.attachment.filePath)).includes('supplement only') &&
+      (await IOUtils.readUTF8(primary.attachment.filePath)) === beforePrimary, 'translated the wrong window');
+    assert(ctl.splitManager.sessions.has(otherKey), 'translation opened in another window');
+    await pass('implicit translation in an independent window writes only its active PDF');
+    await selectPaper(mainWindow, primary.tab, primary.item);
+    const stableID = ctl.readerContext(primary.tab).tabID;
+    if (movableTabs) {
+      const movePrimary = async (from, to) => {
+        const oldID = primary.tab.tabID;
+        const newID = await from.Zotero_Tabs.moveToWindow(oldID, to);
+        assert(newID && newID !== oldID && primary.tab.tabID === newID &&
+          Zotero.Reader.getByTabID(newID) === primary.tab && !Zotero.Reader.getByTabID(oldID), 'reader did not move');
+        await waitFor(() => {
+          const s = ctl.splitManager.sessions.get(stableID);
+          return s?.pdfIframe === primary.tab._iframe && s.panelHost.isConnected &&
+            s.panelHost.ownerDocument.defaultView === to && ctl.readers.get(stableID)?.owner === to &&
+            ctl.toolbarMenuCleanups.has(stableID);
+        }, 'unbound panel after moving');
+        await selectPaper(to, primary.tab, primary.item);
+        assert(ctl.readerContext(primary.tab).tabID === stableID && ctl.findReader(stableID)?.itemID === primary.item.id &&
+          ctl.docsByTab.get(stableID)?.itemID === primary.item.id, 'lost session identity');
+        assert(primary.tab._iframeWindow.document.querySelectorAll('.zmt-toolbar-split').length === 1 &&
+          primary.tab._iframe.parentElement.querySelectorAll('.zmt-panel-host').length === 1, 'duplicate or missing controls');
+      };
+      const panel = () => ctl.splitManager.sessions.get(stableID).view;
+      const query = panel().shadow.querySelector('.zmt-search');
+      query.value = 'main';
+      query.dispatchEvent(new mainWindow.Event('input'));
+      await movePrimary(mainWindow, otherWindow);
+      assert(panel().shadow.querySelector('.zmt-search').value === 'main' &&
+        panel().contentEl.textContent.includes('main'), 'lost search or translation on move');
+      await pass('move a loaded reader between windows with its search, translation and toolbar');
+
+      // Hold the mock translator at a known point, move the same reader back,
+      // close its former window, then cancel through the migrated controls.
+      let signal;
+      ctl.createTranslator = () => ({translateBlocks:async (items, options) => {
+        signal = options.signal;
+        options.onProgress({stage:'translating', current:1, total:2, message:'partial',
+          partialBlocks:[{...items[0],translated:'during transfer'}]});
+        return new Promise((_,reject) => signal.addEventListener('abort', () => reject(Error('aborted')), {once:true}));
+      }});
+      const moving = ctl.runTranslationForReader(primary.tab, {forceRetranslate:true});
+      await waitFor(() => signal && panel().previewing, 'translation did not start before moving');
+      await movePrimary(otherWindow, mainWindow);
+      assert(!signal.aborted && panel().previewing && ctl.activeJobs.has(stableID), 'move cancelled active job');
+      otherReader.close();
+      await waitFor(() => otherWindow.closed && !ctl.readers.has(otherKey), 'old window resources retained');
+      assert(!signal.aborted && !mainWindow.closed && panel().previewing, 'old window cleanup cancelled moved session');
+      panel().cancelBtn.click();
+      assert(signal.aborted, 'migrated cancel button inactive');
+      await moving;
+      assert(signal.aborted && !ctl.activeJobs.has(stableID) && !panel().previewing &&
+        panel().contentEl.textContent.includes('main') && (await IOUtils.readUTF8(primary.attachment.filePath)) === beforePrimary,
+        'cancellation after move did not restore the saved translation');
+      await pass('active translation survives relocation and source window closure, then cancels without writing');
+    } else {
+      otherReader.close();
+      await waitFor(() => otherWindow.closed && !ctl.readers.has(otherKey), 'legacy window resources retained');
+    }
+    for (const {tab} of siblings) tabs.close(tab.tabID);
+    await waitFor(() => !ctl.readers.has(stableID) && !ctl.splitManager.sessions.has(stableID) &&
+      !ctl.toolbarMenuCleanups.has(stableID) && !ctl.mouseUpCleanups.has(stableID), 'moved reader state retained');
+    await pass('final close releases the original reader session and its listeners');
     const unbound = await Zotero.Attachments.importFromFile({
       file:PathUtils.join(dir,'fixture.pdf'), libraryID:Zotero.Libraries.userLibraryID, contentType:'application/pdf',
     });
@@ -896,6 +1095,27 @@ async function runChecks() {
       'read-only sidecar');
     tabs.close(draftReader.tabID);
     await pass('standalone candidate stays read-only without an official attachment');
+    // Work exclusively in the temporary profile. Verify the real preferences
+    // entry point, lazy script loading and persistence across pane re-creation.
+    const prefsWindow = () => Services.wm.getMostRecentWindow('zotero:pref');
+    const followPref = 'extensions.zotero.zmt.autoFollowSelection';
+    const initialFollow = Zotero.Prefs.get(followPref, true);
+    assert(typeof initialFollow === 'boolean' && addon.prefPaneID && !prefsWindow(), 'unexpected preferences state');
+    for (const next of [!initialFollow, initialFollow]) {
+      addon.openPreferences();
+      await waitFor(() => prefsWindow()?.document.getElementById('zmt-prefs-root')?.dataset.zmtBound === '1',
+        'preference pane did not initialize');
+      const prefs = prefsWindow();
+      assert(prefs !== mainWindow && prefs.document.getElementById('zmt-parser-provider').value === 'pdfjs',
+        'preferences did not load the fixture parser');
+      const checkbox = prefs.document.getElementById('zmt-auto-follow');
+      assert(checkbox.checked === !next, 'preference not restored on open');
+      checkbox.click();
+      assert(checkbox.checked === next && Zotero.Prefs.get(followPref, true) === next, 'setting not persisted');
+      prefs.close();
+      await waitFor(() => prefs.closed && !prefsWindow(), 'test preferences stayed open');
+    }
+    await pass('preferences window loads, persists and restores the test checkbox across reopen');
     await delay(800);
     report.ok = true;
   } catch(e) {

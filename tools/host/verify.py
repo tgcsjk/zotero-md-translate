@@ -34,6 +34,11 @@ def verify(expected):
     require(json.loads((PLUGIN / "package.json").read_bytes())["version"] == version,
             "Package version differs from manifest")
     require(manifest["applications"]["zotero"]["id"] == ADDON_ID, "Wrong plugin ID")
+    helper = json.loads((Path(__file__).parent / "manifest.json").read_bytes())
+    for config in (manifest, helper):
+        app = config["applications"]["zotero"]
+        require(app.get("strict_min_version") == "6.999" and app.get("strict_max_version") == "11.*",
+                "Unexpected Zotero compatibility range")
     xpi = PLUGIN / "dist" / f"zotero-md-translate-{version}.xpi"
     require(xpi.is_file() and build.is_dir(), "Missing XPI or build directory (run pnpm run build)")
     checksum = digest(xpi)

@@ -1,7 +1,7 @@
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 
 /**
- * Reliable three-tier clipboard write helper for Zotero 7–10:
+ * Reliable three-tier clipboard write helper for Zotero 7–11:
  * 1. `navigator.clipboard.writeText`
  * 2. Gecko XPCOM `@mozilla.org/widget/clipboardhelper;1` (`nsIClipboardHelper`)
  * 3. Hidden `<textarea>` + `execCommand('copy')`

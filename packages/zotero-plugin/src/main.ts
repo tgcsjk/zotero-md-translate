@@ -55,7 +55,9 @@ class ZoteroMdTranslateAddon {
       | (Window & { openPreferences?: (paneID?: string) => void; ZoteroPane?: { openPreferences?: (paneID?: string) => void } })
       | undefined;
     try {
-      if (win?.openPreferences) {
+      if (Zotero.Utilities?.Internal?.openPreferences) {
+        Zotero.Utilities.Internal.openPreferences(this.prefPaneID);
+      } else if (win?.openPreferences) {
         win.openPreferences(this.prefPaneID);
       } else if (win?.ZoteroPane?.openPreferences) {
         win.ZoteroPane.openPreferences(this.prefPaneID);

@@ -75,7 +75,7 @@ function origin(url: string) {
   return '';
 }
 
-function loadAndBind(doc?: Document): void {
+export function loadAndBind(doc?: Document): void {
   const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined);
   if (!targetDoc) return;
 
@@ -340,21 +340,14 @@ function loadAndBind(doc?: Document): void {
   }
 }
 
-const api = {
-  init: loadAndBind,
-};
-
-// Expose on both window and globalThis for Zotero 8-10 isolated preference pane scopes
-(globalThis as Record<string, unknown>).ZMT_Preferences = api;
-if (typeof window !== 'undefined') {
-  (window as unknown as Record<string, unknown>).ZMT_Preferences = api;
-}
-
-// Idempotent auto-initialization across Zotero 7-10 preference loading timings
-loadAndBind();
+// Preference scripts can run before the fragment is inserted. Zotero dispatches
+// a non-bubbling load event on the imported root, so listen in the capture phase.
 if (typeof document !== 'undefined') {
-  document.addEventListener('DOMContentLoaded', () => loadAndBind(document), { once: true });
-}
-if (typeof setTimeout === 'function') {
-  setTimeout(() => loadAndBind(), 0);
+  const onPaneLoad = (event: Event) => {
+    if ((event.target as Element | null)?.id !== 'zmt-prefs-root') return;
+    document.removeEventListener('load', onPaneLoad, true);
+    loadAndBind(document);
+  };
+  document.addEventListener('load', onPaneLoad, true);
+  if (document.getElementById('zmt-prefs-root')) loadAndBind(document);
 }

@@ -198,13 +198,74 @@ async function resolveTargetPdf(params: {
   return null;
 }
 
+type ReaderWindow = Window & {
+  Zotero_Tabs?: Pick<typeof Zotero_Tabs, 'selectedID'>;
+  reader?: ZoteroReaderLike;
+};
+
+function recentWindow(): ReaderWindow | undefined {
+  // An external CLI usually has focus itself. Include the old standalone
+  // reader windows, and don't let getMainWindow() prefer a library in 11.
+  const services = typeof Services !== 'undefined' ? Services : undefined;
+  if (services?.focus?.activeWindow) return services.focus.activeWindow;
+  if (services?.wm) return services.wm.getMostRecentWindow(null) ?? undefined;
+  const windows = Zotero.getMainWindows?.();
+  if (windows) return windows.length === 1 ? windows[0] : undefined;
+  return Zotero.getMainWindow?.();
+}
+
+function isLiveReader(reader: ZoteroReaderLike & { _isTabClosed?: boolean }): boolean {
+  return !reader._isTabClosed && reader._iframe?.isConnected !== false &&
+    !reader._iframe?.ownerDocument?.defaultView?.closed;
+}
+
 function getActiveReader(): ZoteroReaderLike | undefined {
-  const activeTabID = typeof Zotero_Tabs !== 'undefined' ? Zotero_Tabs.selectedID : '';
-  if (activeTabID) {
-    const r = Zotero.Reader.getByTabID(activeTabID);
-    if (r) return r;
+  try {
+    const win = recentWindow();
+    if (!win || win.closed) return;
+    const tabs = win.Zotero_Tabs;
+    // 7–10 attach a detached reader directly to reader.xhtml. A library,
+    // note or unloaded tab must never silently select a background PDF.
+    const id = tabs?.selectedID;
+    const reader = tabs ? (id ? Zotero.Reader.getByTabID(id) : undefined) : win.reader;
+    if (!reader || !isLiveReader(reader) || (tabs ? reader.tabID !== id : reader.tabID)) return;
+    const owner = reader._iframe?.ownerDocument?.defaultView;
+    if (owner && owner !== win) return;
+    return reader;
+  } catch {
+    // A window or browser being destroyed may already be a dead wrapper.
+    return;
   }
-  return Zotero.Reader._readers?.[0];
+}
+
+interface ActivePdf {
+  reader: ZoteroReaderLike;
+  pdfItem: ZoteroItemLike;
+}
+
+function stillSelected({ reader, pdfItem }: ActivePdf): boolean {
+  return getActiveReader() === reader && reader.itemID === pdfItem.id;
+}
+
+async function activePdf(): Promise<ActivePdf | undefined> {
+  const reader = getActiveReader();
+  if (!reader) return;
+  const pdfItem = await Zotero.Items.getAsync(reader.itemID);
+  if (!pdfItem || !pdfItem.isPDFAttachment()) return;
+  const active = { reader, pdfItem };
+  return stillSelected(active) ? active : undefined;
+}
+
+const NO_ACTIVE_PDF = 'Select a PDF in Zotero or specify its itemKey or pdfPath.';
+
+function checkSelection(active: ActivePdf | undefined): void {
+  if (active && !stillSelected(active)) throw new InvalidRequest(NO_ACTIVE_PDF);
+}
+
+function matchingReader(itemID: number): ZoteroReaderLike | undefined {
+  const active = getActiveReader();
+  if (active?.itemID === itemID) return active;
+  return Zotero.Reader._readers?.find(r => r.itemID === itemID && isLiveReader(r));
 }
 
 export class LocalServer {
@@ -227,13 +288,14 @@ export class LocalServer {
         const authErr = checkAuth(request);
         if (authErr) return authErr;
 
-        const reader = getActiveReader();
+        const active = await activePdf();
         let activePaper: Record<string, unknown> | null = null;
-        if (reader) {
-          const pdfItem = await Zotero.Items.getAsync(reader.itemID);
-          if (pdfItem) {
-            const ctx = await getPdfContext(pdfItem);
-            const mdAtt = await findTranslationAttachment(pdfItem).catch(() => null);
+        if (active) {
+          const { reader, pdfItem } = active;
+          const ctx = await getPdfContext(pdfItem);
+          const mdAtt = await findTranslationAttachment(pdfItem).catch(() => null);
+          const translationPath = mdAtt ? (await mdAtt.getFilePathAsync()) || null : null;
+          if (stillSelected(active)) {
             activePaper = {
               tabID: reader.tabID,
               pdfItemKey: pdfItem.key,
@@ -242,7 +304,7 @@ export class LocalServer {
               pdfPath: ctx.pdfPath,
               hasTranslation: Boolean(mdAtt),
               translationFileName: mdAtt?.attachmentFilename || ctx.mdFileName,
-              translationPath: mdAtt ? (await mdAtt.getFilePathAsync()) || null : null,
+              translationPath,
             };
           }
         }
@@ -327,6 +389,10 @@ export class LocalServer {
           const pdfPath = typeof body.pdfPath === 'string' ? body.pdfPath.trim() : '';
           const parserChoice = typeof body.parser === 'string' ? body.parser.toLowerCase() : getPluginConfig().parserProvider;
 
+          if (('itemKey' in body && !itemKey) || ('pdfPath' in body && !pdfPath)) {
+            throw new InvalidRequest('Invalid itemKey or pdfPath.');
+          }
+          let active: ActivePdf | undefined;
           let pdfItem: ZoteroItemLike | null = null;
           if (!['pdfjs', 'mineru'].includes(parserChoice)) throw new InvalidRequest('Invalid parser.');
           let resolvedPath = '';
@@ -340,16 +406,15 @@ export class LocalServer {
               resolvedPath = pdfPath;
             }
           } else {
-            const active = getActiveReader();
-            if (active) {
-              pdfItem = (await Zotero.Items.getAsync(active.itemID)) || null;
-              if (pdfItem?.isPDFAttachment()) resolvedPath = (await pdfItem.getFilePathAsync()) || '';
-            }
+            active = await activePdf();
+            if (!active) throw new InvalidRequest(NO_ACTIVE_PDF);
+            pdfItem = active.pdfItem;
+            resolvedPath = (await pdfItem.getFilePathAsync()) || '';
           }
 
+          checkSelection(active);
           if (parserChoice === 'pdfjs') {
-            const readers = Zotero.Reader._readers ?? [];
-            const matching = readers.find((r) => r.itemID === pdfItem?.id);
+            const matching = active?.reader ?? (pdfItem && matchingReader(pdfItem.id));
             if (!matching) {
               return jsonResponse(404, { error: 'PDF must be open in a Zotero reader tab for pdfjs extraction.' });
             }
@@ -368,7 +433,9 @@ export class LocalServer {
             return jsonResponse(404, { error: 'Local PDF file not found.' });
           }
           await checkPdf(resolvedPath, !pdfItem);
+          checkSelection(active);
           const rawPdf = await IOUtils.read(resolvedPath);
+          checkSelection(active);
           const pdfBytes = toLocalUint8Array(rawPdf);
           if (!pdfBytes || pdfBytes.byteLength === 0) {
             return jsonResponse(400, { error: 'PDF file is empty (0 bytes).' });
@@ -404,6 +471,7 @@ export class LocalServer {
           const pdfPath = typeof body.pdfPath === 'string' ? body.pdfPath.trim() : '';
           const force = body.force === true;
 
+          let active: ActivePdf | undefined;
           let pdfItem: ZoteroItemLike | null = null;
           if (itemKey || pdfPath) {
             const target = await resolveTargetPdf({
@@ -413,8 +481,9 @@ export class LocalServer {
             });
             pdfItem = target?.pdfItem ?? null;
           } else {
-            const active = getActiveReader();
-            if (active) pdfItem = (await Zotero.Items.getAsync(active.itemID)) || null;
+            active = await activePdf();
+            if (!active) throw new InvalidRequest(NO_ACTIVE_PDF);
+            pdfItem = active.pdfItem;
           }
 
           if (!pdfItem) {
@@ -423,9 +492,15 @@ export class LocalServer {
 
           if (!pdfItem.isPDFAttachment()) throw new InvalidRequest('Expected a PDF attachment.');
           const file = await pdfItem.getFilePathAsync();
+          checkSelection(active);
           if (file && getPluginConfig().parserProvider === 'mineru') await checkPdf(file);
-          const reader = await Zotero.Reader.open(pdfItem.id);
+          checkSelection(active);
+          let reader = active?.reader ?? matchingReader(pdfItem.id);
           if (!reader) {
+            const win = recentWindow();
+            reader = await Zotero.Reader.open(pdfItem.id, undefined, win?.Zotero_Tabs ? { window: win } : undefined);
+          }
+          if (!reader || reader.itemID !== pdfItem.id || !isLiveReader(reader)) {
             return jsonResponse(500, { error: 'Failed to open Zotero reader for target PDF.' });
           }
 

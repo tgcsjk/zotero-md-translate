@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Zotero 7-10 PDF-to-Markdown translation plugin with side-by-side split view, paragraph alignment, and local Agent HTTP API",
+  "description": "Zotero 7-11 PDF-to-Markdown translation plugin with side-by-side split view, paragraph alignment, and local Agent HTTP API",
   "packageManager": "pnpm@11.23.0",
   "scripts": {
     "build": "pnpm --filter @zmt/core build && pnpm --filter @zmt/zotero-plugin build && pnpm --filter @zmt/cli build",

@@ -4,7 +4,7 @@
 
 ## 🛠️ 构建工作区
 
-这是 pnpm 管理的 TypeScript 工作区。根 [package.json](../package.json) 指定 pnpm 11.23.0。本次在 Windows、Node.js 22.18.0 下验证。根工作区、Core 和 CLI 的版本号与 XPI 的发行版本分开管理。
+这是 pnpm 管理的 TypeScript 工作区。根 [package.json](../package.json) 指定 pnpm 11.23.0。本次在 Windows、Node.js 24.21.0 下验证。根工作区、Core 和 CLI 的版本号与 XPI 的发行版本分开管理。
 
 ```powershell
 node --version
@@ -54,6 +54,9 @@ git diff --check
 
 ## 📍 阅读器状态约定
 
+- **窗口移动。** 宿主可能在移动标签时复用同一阅读器并重设 `tabID`。用 `readerContext(reader).tabID` 访问插件会话，用当前宿主 ID 查询 `Zotero.Reader`。只迁移同一个阅读器和 PDF。旧版无标签的独立窗口仍有自己的会话键。
+- **自动选择 PDF。** 当前窗口、选中标签、阅读器归属和附件身份必须吻合。无明确目标时停止。文献库右键菜单使用回调传入的条目和所属窗口。
+
 1. **分离导航与写回。** 搜索框、箭头、返回和错误公式栏在正文外。鼠标按下时保留正文选区，键盘激活使用原生按钮。避免在文档级拦截搜索快捷键。Ctrl+C、Cmd+C、Ctrl+Insert、Ctrl+Shift+C 的处理需要考虑焦点和输入法状态。
 2. **同一面板共享命中序号。** `stepHit` 服务鼠标和键盘，搜索单位是段。使用 TeX 和可读公式两种表示，跳过内部双层渲染。全文渲染创建新节点，`updateBlock` 复用节点时调用 `refresh(article)`，使对应的 WeakMap 项失效。
 3. **跳转之前只记一次起点。** `capture()` 读取首个可见段的 ID、相对偏移和滚动值。无命中及后台更新不建立记录。返回时先收起按钮，再按最终布局恢复，锚点消失时限制在当前滚动区间。
@@ -92,7 +95,7 @@ pnpm exec vitest run packages/core/test/release034.test.ts packages/core/test/la
 [独立入口](../tools/host/run.py) 使用 Python 3.10+ 标准库和 Node.js。Windows 默认查找 Program Files 下的 Zotero，也可以通过 `ZOTERO_EXE` 或 `--zotero` 指定程序。完整构建一次后，用同一份 XPI 执行以下命令。
 
 ```powershell
-$xpi = 'packages/zotero-plugin/dist/zotero-md-translate-0.3.7.xpi'
+$xpi = 'packages/zotero-plugin/dist/zotero-md-translate-0.4.0.xpi'
 $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $xpi).Hash
 pnpm run check:xpi --sha256 $sha
 pnpm run test:host --sha256 $sha --timeout 240
@@ -111,6 +114,30 @@ pnpm run test:host --sha256 $sha --timeout 240
 | 文件与 Agent | 主文与附件不串稿，重复操作被拦截，冲突停止，提示词复用，未完成稿不自动接收，正式替换后旧撤销失效 |
 | 请求和资源 | SSE 分片、流内错误、非流式、取消、超时、422 降级、429 限流。外部图初次打开、刷新、悬停和点击的新增请求为 0、0、0、1 |
 | 生命周期 | 面板与 PDF 标签分别开关 30 次。菜单和按钮不重复，聚焦监听有效且不重复，关闭后无残留调用，独立窗口状态回收 |
+
+### 从旧版升级并验证 CLI
+
+[升级测试](../tools/host/upgrade.py)需要可信的本地旧版安装包，以及能运行旧版的 Zotero。它在新建的临时空库中写入合成 PDF、译文和一条笔记，使用 Zotero 的插件管理器装入候选包，然后重启验证。升级到 Zotero 11 时，默认先在 10 中完成插件升级。加 `--recover` 可先让 11 确认旧插件因不兼容被停用，再从本地安装候选包。两个进程只共享这一次的临时库。
+
+```powershell
+python -B tools/host/upgrade.py --previous-xpi $previousXpi --source-zotero $sourceExe --zotero $targetExe --sha256 $sha
+```
+
+运行前将 `$previousXpi`、`$sourceExe`、`$targetExe` 分别设为旧包、起始宿主和目标宿主的路径。原地升级插件时可省略 `--source-zotero`。与常规联测分开运行的[升级辅助程序](../tools/host/upgrade.js)会临时开启随机回环端口，使用一次性令牌验证真实 CLI 的状态、搜索、提取、导入、错误令牌和关闭接口，并检查插件禁用、重新启用及笔记保留。结果写入 `build/zmt-upgrade-*.json`。
+
+### v0.4.0 实测基线
+
+Windows x64，Node.js 24.21.0，pnpm 11.23.0。共 38 个测试文件，346 项通过。使用同一个 XPI 完成以下独立宿主测试。各版按支持的窗口和菜单能力执行适用场景。
+
+| Zotero | 通过项数 | 特有检查 |
+|---|---:|---|
+| 7.0 | 57 | 旧版独立阅读器和取消请求。该版没有新版菜单管理器 |
+| 8.0 | 58 | 真实文献库菜单命令、旧版独立阅读器 |
+| 9.0 | 58 | 真实文献库菜单命令、旧版独立阅读器 |
+| 10.0.11 | 58 | 真实文献库菜单命令、旧版独立阅读器 |
+| 11.0 | 61 | 第二个库标签、跨窗移动和回迁、关闭来源窗口后仍可取消任务 |
+
+在 7–10 上用插件管理器从 v0.3.7 升级后重启。另测 10.0.11 到 11.0 的两种顺序，分别先升级插件或先升级宿主。检查旧附件、文末笔记、复制模式、真实回环接口、CLI、禁用再启用。测试库只含合成内容。未覆盖所有补丁版本、macOS、Linux、真实系统输入法和剪贴板、第三方在线服务。
 
 ### v0.3.7 实测基线
 
@@ -136,7 +163,7 @@ node --check packages/zotero-plugin/build/addon/prefs.js
 node --check packages/zotero-plugin/build/addon/content/scripts/main.js
 node --check packages/zotero-plugin/build/addon/content/scripts/prefsPane.js
 node --check packages/cli/dist/zmt.mjs
-Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-md-translate-0.3.7.xpi
+Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-md-translate-0.4.0.xpi
 ```
 
 3. 核对 [构建脚本](../packages/zotero-plugin/scripts/build.mjs) 的输出。XPI 根目录应有 `manifest.json`、`bootstrap.js` 和 `prefs.js`，检查 ZIP 的 CRC、路径、权限、XML、PNG、20 个本地 WOFF2 字体及目录逐文件一致性。

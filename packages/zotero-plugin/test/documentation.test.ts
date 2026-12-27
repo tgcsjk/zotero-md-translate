@@ -62,6 +62,13 @@ function checkDoc(name: string, source: string) {
 it('keeps the current package, manifest and install example in sync', () => {
   expect(manifest.version).toBe(version);
   expect(manifest.applications.zotero.id).toBe('zotero-md-translate@local.dev');
+  const helper = JSON.parse(read('tools/host/manifest.json'));
+  for (const addon of [manifest, helper]) {
+    expect(addon.applications.zotero).toMatchObject({
+      strict_min_version: '6.999',
+      strict_max_version: '11.*',
+    });
+  }
   expect(read('docs/DEVELOPMENT.md')).toContain('zotero-md-translate-' + version + '.xpi');
   for (const file of ['README.md', 'AGENT_PROTOCOL.md', 'docs/USER_GUIDE.md']) expect(read(file)).toContain('v' + version);
 });

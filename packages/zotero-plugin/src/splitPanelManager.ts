@@ -122,9 +122,7 @@ export class SplitPanelManager {
 
   public open(reader: ZoteroReaderLike, initialTitle?: string): void {
     const existing = this.sessions.get(reader.tabID);
-    if (existing && (existing.pdfIframe !== reader._iframe || !existing.panelHost.isConnected)) {
-      this.close(reader.tabID);
-    } else if (existing) {
+    if (existing && existing.pdfIframe === reader._iframe && existing.panelHost.isConnected) {
       if (initialTitle) existing.view.setTitle(initialTitle, true);
       return;
     }
@@ -139,6 +137,14 @@ export class SplitPanelManager {
     const ownerDoc = parent.ownerDocument;
     const ownerWin = ownerDoc.defaultView;
     if (!ownerWin) return;
+
+    // Zotero 11 moves the loaded document into a new browser. Reattach just our
+    // panel to that browser's parent, preserving its state and pending operations.
+    const moving = existing?.reader === reader && existing.pdfIframe !== pdfIframe
+      ? existing : undefined;
+    const finishMove = moving?.view.prepareWindowMove();
+    if (moving) this.releaseLayout(moving);
+    else if (existing) this.close(reader.tabID);
 
     const savedParent = captureProps(parent, [
       'display',
@@ -158,7 +164,7 @@ export class SplitPanelManager {
     ]);
 
     const mode = this.detectLayoutMode(parent, pdfIframe, ownerWin);
-    const ratio = getPluginConfig().splitRatio;
+    const ratio = moving?.ratio ?? getPluginConfig().splitRatio;
 
     // Draggable vertical splitter with visible grip dots
     const splitter = ownerDoc.createElementNS(HTML_NS, 'div') as HTMLElement;
@@ -194,7 +200,7 @@ export class SplitPanelManager {
     splitter.appendChild(grip);
 
     // Shadow DOM host element (NEVER blocked by Gecko jar:file:// iframe CSP)
-    const panelHost = ownerDoc.createElementNS(HTML_NS, 'div') as HTMLElement;
+    const panelHost = moving?.panelHost ?? ownerDoc.createElementNS(HTML_NS, 'div') as HTMLElement;
     panelHost.className = 'zmt-panel-host';
     panelHost.style.cssText = [
       'display: flex',
@@ -227,7 +233,7 @@ export class SplitPanelManager {
       canUndoBlock: (blockId) => Boolean(this.callbacks.canUndoBlock?.(tabID, blockId)),
       isBlockBusy: (blockId) => Boolean(this.callbacks.isBlockBusy?.(tabID, blockId)),
     };
-    const view = new MarkdownPanelView(panelHost, viewCallbacks);
+    const view = moving?.view ?? new MarkdownPanelView(panelHost, viewCallbacks);
 
     const session: SplitPanelSession = {
       tabID,
@@ -241,6 +247,7 @@ export class SplitPanelManager {
       savedParent,
       savedPdf,
       ratio,
+      previewFailed: moving?.previewFailed,
     };
 
     // IMPORTANT: Never reparent `pdfIframe` (moving an iframe reloads PDF.js state in Gecko).
@@ -265,6 +272,7 @@ export class SplitPanelManager {
     }
 
     this.applyLayout(session);
+    finishMove?.();
 
     if (typeof ownerWin.ResizeObserver === 'function') {
       session.resizeObserver = new ownerWin.ResizeObserver(() => {
@@ -523,19 +531,22 @@ export class SplitPanelManager {
   public close(tabID: string): void {
     const session = this.sessions.get(tabID);
     if (!session) return;
-    this.sessions.delete(tabID);
-
+    session.view.destroy();
+    this.releaseLayout(session);
     const win = session.parent.ownerDocument.defaultView;
+    if (win && !win.closed && session.pdfIframe.isConnected) this.schedulePdfResize(session, win);
+  }
+
+  private releaseLayout(session: SplitPanelSession): void {
+    this.sessions.delete(session.tabID);
     session.cleanupDrag?.();
     session.resizeObserver?.disconnect();
-    session.view.destroy();
     session.splitter.remove();
     session.panelHost.remove();
 
     restoreProps(session.savedParent);
     restoreProps(session.savedPdf);
 
-    if (win && !win.closed && session.pdfIframe.isConnected) this.schedulePdfResize(session, win);
     if (![...this.sessions.values()].some(s => s.parent.ownerDocument === session.parent.ownerDocument)) {
       removeGlobalFontStyles(session.parent.ownerDocument);
     }

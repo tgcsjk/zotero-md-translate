@@ -131,6 +131,26 @@ it('separates detached windows without modifying the host reader or sharing tab 
   expect(ctl.findReader(second.tabID)).toBe(second);
 });
 
+it('forwards window signals to sandbox fetch when the sandbox lacks AbortSignal', async () => {
+  const { zoteroFetch } = await import('../src/zoteroFetch');
+  const controller = new AbortController();
+  const win = { AbortSignal };
+  const request = vi.fn();
+  const fetch = vi.fn((_url, init) => new Promise((_, reject) => {
+    init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once:true });
+  }));
+  vi.stubGlobal('Zotero', { getMainWindow: () => win, HTTP: { request } });
+  vi.stubGlobal('AbortSignal', undefined);
+  vi.stubGlobal('fetch', fetch);
+  const result = zoteroFetch('https://test.invalid/chat/completions', {
+    method:'POST', signal:controller.signal, stream:true,
+  });
+  controller.abort();
+  await expect(result).rejects.toThrow('aborted');
+  expect(fetch.mock.calls[0][1].signal).toBe(controller.signal);
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('passes cancellation to Zotero HTTP without falling through to a second backend', async () => {
   const { zoteroFetch } = await import('../src/zoteroFetch');
   const cancel = vi.fn();
