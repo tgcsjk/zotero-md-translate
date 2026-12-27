@@ -168,5 +168,14 @@ Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-m
 
 3. 核对 [构建脚本](../packages/zotero-plugin/scripts/build.mjs) 的输出。XPI 根目录应有 `manifest.json`、`bootstrap.js` 和 `prefs.js`，检查 ZIP 的 CRC、路径、权限、XML、PNG、20 个本地 WOFF2 字体及目录逐文件一致性。
 4. 启动隔离实例验证实际安装文件，核对哈希。重新打包可能改变 ZIP 时间戳，需重新验证。更新文档、发布记录和下一版清单。打包与向远端发布是独立操作。
-5. 正式版发布后，从 GitHub Release 回下载 XPI，核对 SHA-256。将版本号、固定版本的附件链接、`sha256:` 加小写十六进制摘要及 XPI 中的 Zotero 兼容范围写入主分支根目录的 [updates.json](../updates.json)。保留旧版插件使用的 ID 和清单地址。不要使用指向最新版本的浮动链接。
+5. 在 GitHub 新建 Release 草稿，使用 `vX.Y.Z` 标签，附上验证过的 `zotero-md-translate-X.Y.Z.xpi`，再发布为正式版。GitHub Actions 会自动更新 [updates.json](../updates.json)。请在 [Actions](https://github.com/tgcsjk/zotero-md-translate/actions/workflows/update-manifest.yml) 确认运行成功。
 6. 从 [旧版插件实际请求的清单地址](https://raw.githubusercontent.com/tgcsjk/zotero-md-translate/main/updates.json) 读取线上内容。用隔离配置安装旧版，检查更新、安装并重启，核对版本和文件哈希。已安装同版本的用户应收不到重复更新。
+
+### 自动更新清单
+
+[工作流](../.github/workflows/update-manifest.yml) 处理正式发布和预发布转正式版，跳过草稿、预发布和旧版本。[生成脚本](../tools/release/update_manifest.py) 下载本次发布的 XPI，核对 GitHub 的 SHA-256、插件 ID、版本号和更新地址，从包内读取 Zotero 兼容范围。只有清单发生变化时才会向 `main` 提交 `updates.json`。验证失败时保留现有清单。
+
+- 如果附件上传较晚，工作流会自动重试。若仍失败，补齐该版本的附件后，在原运行页面选择 **Re-run failed jobs**，可重新处理该次发布。
+- 如需核对最新正式版，在 **Actions → Update Zotero manifest → Run workflow** 选择 `main`。已上线的同版本摘要发生变化时，工作流会报错。需要修改已上线的插件时，请递增版本号并发布新包。
+- 通过网页或本机 `gh release` 发布可直接触发。如果以后改用另一个工作流的默认 `GITHUB_TOKEN` 发布，请在发布成功后[显式触发此工作流](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)。
+- 在仓库根目录运行 `python -B -m unittest discover -s tools/release` 可离线测试更新规则。

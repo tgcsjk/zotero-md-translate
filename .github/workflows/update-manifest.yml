@@ -1,0 +1,50 @@
+name: Update Zotero manifest
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zotero-update-manifest
+  queue: max
+
+jobs:
+  sync:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+
+      - name: Test update rules
+        run: python3 -m unittest discover -s tools/release
+
+      - name: Verify published XPI and generate updates.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: python3 tools/release/update_manifest.py
+
+      - name: Commit only updates.json if it changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- updates.json; then
+            echo "No change to updates.json"
+            exit 0
+          fi
+          version=$(jq -er '.addons["zotero-md-translate@local.dev"].updates[0].version' updates.json)
+          # The blob SHA prevents overwriting a concurrent edit of the feed.
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/updates.json" \
+            -f branch=main -f sha="$(git rev-parse HEAD:updates.json)" \
+            -f message="chore: update Zotero manifest to v$version" \
+            -f content="$(base64 -w0 updates.json)" --jq '.commit.html_url'
