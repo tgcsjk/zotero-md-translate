@@ -86,6 +86,12 @@
 
 ## 安装方法
 
+### 已安装旧版
+
+开启插件自动更新后，Zotero 会定期检查并安装兼容的新版。想立即升级，可在 **工具 → 插件** 中点击齿轮，选择 **检查更新**（Check for Updates）。如果关闭了自动安装，请在检测到新版后手动确认更新。
+
+若网络无法访问 GitHub 更新清单或下载附件，可按下方步骤从文件安装。无需先卸载旧版。
+
 ### 方式一：安装打包好的 `.xpi` 插件（推荐）
 1. 从本仓库的 [Releases](https://github.com/tgcsjk/zotero-md-translate/releases) 页面下载所需版本的 `zotero-md-translate-<版本号>.xpi`。
 2. 打开 Zotero，进入顶部菜单：**工具 → 插件**。

@@ -168,3 +168,5 @@ Get-FileHash -Algorithm SHA256 -LiteralPath packages/zotero-plugin/dist/zotero-m
 
 3. 核对 [构建脚本](../packages/zotero-plugin/scripts/build.mjs) 的输出。XPI 根目录应有 `manifest.json`、`bootstrap.js` 和 `prefs.js`，检查 ZIP 的 CRC、路径、权限、XML、PNG、20 个本地 WOFF2 字体及目录逐文件一致性。
 4. 启动隔离实例验证实际安装文件，核对哈希。重新打包可能改变 ZIP 时间戳，需重新验证。更新文档、发布记录和下一版清单。打包与向远端发布是独立操作。
+5. 正式版发布后，从 GitHub Release 回下载 XPI，核对 SHA-256。将版本号、固定版本的附件链接、`sha256:` 加小写十六进制摘要及 XPI 中的 Zotero 兼容范围写入主分支根目录的 [updates.json](../updates.json)。保留旧版插件使用的 ID 和清单地址。不要使用指向最新版本的浮动链接。
+6. 从 [旧版插件实际请求的清单地址](https://raw.githubusercontent.com/tgcsjk/zotero-md-translate/main/updates.json) 读取线上内容。用隔离配置安装旧版，检查更新、安装并重启，核对版本和文件哈希。已安装同版本的用户应收不到重复更新。

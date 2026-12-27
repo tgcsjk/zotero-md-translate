@@ -1,0 +1,19 @@
+{
+  "addons": {
+    "zotero-md-translate@local.dev": {
+      "updates": [
+        {
+          "version": "0.4.0",
+          "update_link": "https://github.com/tgcsjk/zotero-md-translate/releases/download/v0.4.0/zotero-md-translate-0.4.0.xpi",
+          "update_hash": "sha256:2def5a17bcc54a50fd41edc87ffc93832f6542e7ca279712a2b80504b8a2adce",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "6.999",
+              "strict_max_version": "11.*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
