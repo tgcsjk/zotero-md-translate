@@ -15,11 +15,13 @@
     <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">PDF 解析设置（Parser）</html:h2></label>
 
     <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; padding: 6px 4px;">
-      <html:label for="zmt-parser-provider">解析引擎</html:label>
-      <html:select id="zmt-parser-provider" data-zmt-key="parserProvider" style="padding: 4px 6px;">
-        <html:option value="mineru">MinerU 云端 API v4（推荐：公式/双栏/表格最佳）</html:option>
-        <html:option value="pdfjs">Zotero 内置 PDF.js（零 API Key 兜底）</html:option>
-      </html:select>
+      <label control="zmt-parser-provider">解析引擎</label>
+      <menulist id="zmt-parser-provider" data-zmt-key="parserProvider" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menuitem value="mineru" label="MinerU 云端 API v4（推荐：公式/双栏/表格最佳）" />
+          <menuitem value="pdfjs" label="Zotero 内置 PDF.js（零 API Key 兜底）" />
+        </menupopup>
+      </menulist>
 
       <html:label for="zmt-mineru-base-url">MinerU Base URL</html:label>
       <html:input id="zmt-mineru-base-url" type="text" data-zmt-key="mineruBaseUrl" placeholder="https://mineru.net" style="padding: 4px 6px;" />
@@ -27,18 +29,22 @@
       <html:label for="zmt-mineru-token">MinerU API Token</html:label>
       <html:input id="zmt-mineru-token" type="password" data-zmt-key="mineruApiToken" placeholder="粘贴 MinerU Bearer Token" style="padding: 4px 6px;" />
 
-      <html:label for="zmt-mineru-model">MinerU 模型版本</html:label>
-      <html:select id="zmt-mineru-model" data-zmt-key="mineruModelVersion" style="padding: 4px 6px;">
-        <html:option value="vlm">vlm（高精度视觉多模态）</html:option>
-        <html:option value="pipeline">pipeline（标准高速）</html:option>
-      </html:select>
+      <label control="zmt-mineru-model">MinerU 模型版本</label>
+      <menulist id="zmt-mineru-model" data-zmt-key="mineruModelVersion" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menuitem value="vlm" label="vlm（高精度视觉多模态）" />
+          <menuitem value="pipeline" label="pipeline（标准高速）" />
+        </menupopup>
+      </menulist>
 
-      <html:label for="zmt-mineru-download">MinerU 结果下载</html:label>
-      <html:select id="zmt-mineru-download" data-zmt-key="mineruDownloadMode" style="padding: 4px 6px;">
-        <html:option value="ask">下载失败时询问是否直连（Windows）</html:option>
-        <html:option value="auto">下载失败后自动直连（Windows）</html:option>
-        <html:option value="zotero">仅使用 Zotero 网络</html:option>
-      </html:select>
+      <label control="zmt-mineru-download">MinerU 结果下载</label>
+      <menulist id="zmt-mineru-download" data-zmt-key="mineruDownloadMode" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menuitem value="ask" label="下载失败时询问是否直连（Windows）" />
+          <menuitem value="auto" label="下载失败后自动直连（Windows）" />
+          <menuitem value="zotero" label="仅使用 Zotero 网络" />
+        </menupopup>
+      </menulist>
       <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
         直连仅用于下载 MinerU 官方结果包。Windows 系统 curl 会跳过代理，用阿里公共 DNS 加密查询下载域名。PDF 上传和翻译仍使用原网络。
       </html:div>
@@ -61,34 +67,32 @@
     <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">翻译模型设置（OpenAI 兼容 API）</html:h2></label>
 
     <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center; padding: 6px 4px;">
-      <html:label for="zmt-llm-provider">厂商预设</html:label>
-      <html:select id="zmt-llm-provider" data-zmt-key="llmProvider" style="padding: 4px 6px;">
-        <html:optgroup label="国际主流厂商">
-          <html:option value="openai">OpenAI</html:option>
-          <html:option value="gemini">Google Gemini</html:option>
-          <html:option value="anthropic">Anthropic Claude</html:option>
-          <html:option value="openrouter">OpenRouter</html:option>
-          <html:option value="xai">xAI Grok</html:option>
-          <html:option value="groq">Groq</html:option>
-        </html:optgroup>
-        <html:optgroup label="国内主流厂商">
-          <html:option value="deepseek">DeepSeek</html:option>
-          <html:option value="dashscope">阿里云百炼（通义千问）</html:option>
-          <html:option value="volcengine">火山引擎方舟（豆包）</html:option>
-          <html:option value="zhipu">智谱 AI（GLM）</html:option>
-          <html:option value="moonshot">月之暗面（Kimi）</html:option>
-          <html:option value="siliconflow">硅基流动（SiliconFlow）</html:option>
-          <html:option value="minimax">MiniMax</html:option>
-        </html:optgroup>
-        <html:optgroup label="本地服务（免 API Key）">
-          <html:option value="ollama">Ollama（本地）</html:option>
-          <html:option value="lmstudio">LM Studio（本地）</html:option>
-          <html:option value="local-openai">vLLM / llama.cpp（本地）</html:option>
-        </html:optgroup>
-        <html:optgroup label="其他">
-          <html:option value="custom">自定义（Custom OpenAI 兼容）</html:option>
-        </html:optgroup>
-      </html:select>
+      <label control="zmt-llm-provider">厂商预设</label>
+      <menulist id="zmt-llm-provider" data-zmt-key="llmProvider" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menucaption label="国际主流厂商" />
+          <menuitem value="openai" label="OpenAI" />
+          <menuitem value="gemini" label="Google Gemini" />
+          <menuitem value="anthropic" label="Anthropic Claude" />
+          <menuitem value="openrouter" label="OpenRouter" />
+          <menuitem value="xai" label="xAI Grok" />
+          <menuitem value="groq" label="Groq" />
+          <menucaption label="国内主流厂商" />
+          <menuitem value="deepseek" label="DeepSeek" />
+          <menuitem value="dashscope" label="阿里云百炼（通义千问）" />
+          <menuitem value="volcengine" label="火山引擎方舟（豆包）" />
+          <menuitem value="zhipu" label="智谱 AI（GLM）" />
+          <menuitem value="moonshot" label="月之暗面（Kimi）" />
+          <menuitem value="siliconflow" label="硅基流动（SiliconFlow）" />
+          <menuitem value="minimax" label="MiniMax" />
+          <menucaption label="本地服务（免 API Key）" />
+          <menuitem value="ollama" label="Ollama（本地）" />
+          <menuitem value="lmstudio" label="LM Studio（本地）" />
+          <menuitem value="local-openai" label="vLLM / llama.cpp（本地）" />
+          <menucaption label="其他" />
+          <menuitem value="custom" label="自定义（Custom OpenAI 兼容）" />
+        </menupopup>
+      </menulist>
       <html:div id="zmt-llm-provider-hint" style="grid-column: 2; font-size: 12px; opacity: 0.8;">
         各厂商的 Base URL、API Key 与模型名称会按厂商独立保存在本机，切换时自动恢复。
       </html:div>
@@ -102,14 +106,16 @@
       <html:label for="zmt-llm-model">模型名称</html:label>
       <html:input id="zmt-llm-model" type="text" data-zmt-key="llmModel" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash" style="padding: 4px 6px;" />
 
-      <html:label for="zmt-reasoning-effort">思考强度</html:label>
-      <html:select id="zmt-reasoning-effort" data-zmt-key="reasoningEffort" style="padding: 4px 6px;">
-        <html:option value="minimal">最小（默认，按模型选择最低强度或关闭思考）</html:option>
-        <html:option value="low">低（轻度思考）</html:option>
-        <html:option value="medium">中（均衡思考）</html:option>
-        <html:option value="high">高（深度思考）</html:option>
-        <html:option value="auto">自动（不传思考参数，跟随模型默认）</html:option>
-      </html:select>
+      <label control="zmt-reasoning-effort">思考强度</label>
+      <menulist id="zmt-reasoning-effort" data-zmt-key="reasoningEffort" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menuitem value="minimal" label="最小（默认，按模型选择最低强度或关闭思考）" />
+          <menuitem value="low" label="低（轻度思考）" />
+          <menuitem value="medium" label="中（均衡思考）" />
+          <menuitem value="high" label="高（深度思考）" />
+          <menuitem value="auto" label="自动（不传思考参数，跟随模型默认）" />
+        </menupopup>
+      </menulist>
       <html:div style="grid-column: 2; font-size: 12px; opacity: 0.8;">
         思考参数按接口与模型选择。最小强度不保证关闭思考。日志显示实际发送的参数，服务端可能忽略部分字段。
       </html:div>
@@ -128,11 +134,13 @@
   <groupbox style="margin-bottom: 12px;">
     <label><html:h2 style="margin: 0 0 6px 0; font-size: 14px;">翻译内容与上下文</html:h2></label>
     <html:div style="display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 8px 12px; align-items: center; padding: 6px 4px;">
-      <html:label for="zmt-translation-mode">翻译方式</html:label>
-      <html:select id="zmt-translation-mode" data-zmt-key="translationMode" style="padding: 4px 6px;">
-        <html:option value="auto">自动（短文整篇，长文分批）</html:option>
-        <html:option value="small">小批量（适合输出较短的模型）</html:option>
-      </html:select>
+      <label control="zmt-translation-mode">翻译方式</label>
+      <menulist id="zmt-translation-mode" data-zmt-key="translationMode" native="true" style="min-width: 0; margin: 0;">
+        <menupopup>
+          <menuitem value="auto" label="自动（短文整篇，长文分批）" />
+          <menuitem value="small" label="小批量（适合输出较短的模型）" />
+        </menupopup>
+      </menulist>
       <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
         请求会附带可用的题名和期刊信息，让模型结合原文判断术语含义。分批时会附上部分前文和译文。
       </html:div>
@@ -191,11 +199,13 @@
         在左侧 PDF 中划选段落后自动定位到右侧 Markdown 译文
       </html:label>
       <html:div style="display: grid; grid-template-columns: 160px 1fr; gap: 8px 12px; align-items: center;">
-        <html:label for="zmt-copy-mode">Ctrl+C 复制模式</html:label>
-        <html:select id="zmt-copy-mode" data-zmt-key="copyMode" style="padding: 4px 6px;">
-          <html:option value="plain">纯文字格式（默认：干净纯文本，公式转为可读符号）</html:option>
-          <html:option value="markdown">Markdown 格式（保留 Markdown 语法与 LaTeX 公式）</html:option>
-        </html:select>
+        <label control="zmt-copy-mode">Ctrl+C 复制模式</label>
+        <menulist id="zmt-copy-mode" data-zmt-key="copyMode" native="true" style="min-width: 0; margin: 0;">
+          <menupopup>
+            <menuitem value="plain" label="纯文字格式（默认：干净纯文本，公式转为可读符号）" />
+            <menuitem value="markdown" label="Markdown 格式（保留 Markdown 语法与 LaTeX 公式）" />
+          </menupopup>
+        </menulist>
         <html:div style="grid-column: 2; font-size: 12px; opacity: 0.82;">
           仅在右侧 Markdown 预览区选中文字并按 Ctrl+C（macOS 为 Cmd+C）时生效，不影响 Zotero 其他界面与输入框，也不拦截 Ctrl+Shift+C 快速引用。
         </html:div>

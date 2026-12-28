@@ -808,6 +808,14 @@ async function runChecks() {
       if(doc.querySelectorAll('.zmt-toolbar-split').length!==1||doc.querySelectorAll('.zmt-toolbar-dropdown').length!==1) throw Error('toolbar/menu repeat');
     }
     await pass('toolbar redraw and single menu');
+    const toolbarMenu = doc.querySelector('.zmt-toolbar-dropdown');
+    doc.defaultView.dispatchEvent(new doc.defaultView.Event('resize'));
+    assert(toolbarMenu.isConnected && toolbarMenu.querySelectorAll('[role="menuitem"]').length === 5,
+      'reader resize dismissed the toolbar menu');
+    doc.dispatchEvent(new doc.defaultView.KeyboardEvent('keydown', {key:'Escape'}));
+    assert(!toolbarMenu.isConnected && doc.querySelector('.zmt-toolbar-caret').getAttribute('aria-expanded') === 'false',
+      'toolbar menu did not dismiss on Escape');
+    await pass('toolbar menu survives reader resize and still closes on Escape');
 
     // Zotero 11 would reuse our existing tab for openInWindow. Open a reader-only
     // main window the way Zotero itself does, keeping 7–10's ReaderWindow path.
@@ -1101,13 +1109,49 @@ async function runChecks() {
     const followPref = 'extensions.zotero.zmt.autoFollowSelection';
     const initialFollow = Zotero.Prefs.get(followPref, true);
     assert(typeof initialFollow === 'boolean' && addon.prefPaneID && !prefsWindow(), 'unexpected preferences state');
+    const choices = [
+      ['parserProvider', 'pdfjs', 'mineru'], ['mineruModelVersion', 'vlm', 'pipeline'],
+      ['mineruDownloadMode', 'ask', 'auto'], ['llmProvider', 'openai', 'gemini'],
+      ['reasoningEffort', 'minimal', 'low'], ['translationMode', 'auto', 'small'], ['copyMode', 'plain', 'markdown'],
+    ];
+    // A DOM click alone doesn't test whether the host actually paints a popup.
+    function mouseClick(element) {
+      const owner = element.ownerDocument.defaultView;
+      const box = element.getBoundingClientRect();
+      assert(box.width > 0 && box.height > 0, 'menu target has no layout');
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      for (const type of ['mousemove', 'mousedown', 'mouseup']) {
+        if (typeof owner.synthesizeMouseEvent === 'function') {
+          owner.synthesizeMouseEvent(type, x, y, {button:0, clickCount:1, inputSource:owner.MouseEvent.MOZ_SOURCE_MOUSE},
+            {isDOMEventSynthesized:true});
+        } else {
+          owner.windowUtils.sendMouseEvent(type, x, y, 0, 1, 0);
+        }
+      }
+    }
     for (const next of [!initialFollow, initialFollow]) {
       addon.openPreferences();
       await waitFor(() => prefsWindow()?.document.getElementById('zmt-prefs-root')?.dataset.zmtBound === '1',
         'preference pane did not initialize');
       const prefs = prefsWindow();
-      assert(prefs !== mainWindow && prefs.document.getElementById('zmt-parser-provider').value === 'pdfjs',
-        'preferences did not load the fixture parser');
+      assert(prefs !== mainWindow, 'expected a separate preferences window');
+      const first = next !== initialFollow;
+      for (const [key, original, updated] of choices) {
+        const list = prefs.document.querySelector('#zmt-prefs-root [data-zmt-key="' + key + '"]');
+        assert(list?.value === (first ? original : updated) && list.label, 'incorrect menu value on open');
+        if (!first) continue;
+        list.scrollIntoView({block:'center', behavior:'instant'});
+        await delay(100);
+        mouseClick(list);
+        const popup = list.menupopup;
+        await waitFor(() => popup?.state === 'open' && popup.getBoundingClientRect().height > 0, 'menu did not open');
+        const choice = popup.querySelector('menuitem[value="' + updated + '"]');
+        choice.scrollIntoView({block:'nearest', behavior:'instant'});
+        await delay(100);
+        mouseClick(choice);
+        await waitFor(() => popup.state === 'closed' && list.value === updated &&
+          Zotero.Prefs.get('extensions.zotero.zmt.' + key, true) === updated, 'menu choice not saved');
+      }
       const checkbox = prefs.document.getElementById('zmt-auto-follow');
       assert(checkbox.checked === !next, 'preference not restored on open');
       checkbox.click();
@@ -1116,6 +1160,7 @@ async function runChecks() {
       await waitFor(() => prefs.closed && !prefsWindow(), 'test preferences stayed open');
     }
     await pass('preferences window loads, persists and restores the test checkbox across reopen');
+    await pass('all seven preferences menus open by mouse, save a new item and restore it on reopen');
     await delay(800);
     report.ok = true;
   } catch(e) {

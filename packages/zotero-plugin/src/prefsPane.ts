@@ -19,7 +19,8 @@ import {
 } from './prefs';
 import { clearMinerUCache } from './mineruCache';
 
-type FormControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+// XUL menulists expose the same value property as HTML text controls.
+type FormControl = Element & { value: string };
 
 const LLM_PROFILE_KEYS = new Set<string>(['llmProvider', 'llmBaseUrl', 'llmApiKey', 'llmModel']);
 
@@ -83,7 +84,7 @@ export function loadAndBind(doc?: Document): void {
   if (!root) return;
 
   // Always hydrate latest values from Zotero prefs
-  const controls = Array.from(root.querySelectorAll('[data-zmt-key]')) as FormControl[];
+  const controls = Array.from(root.querySelectorAll<FormControl>('[data-zmt-key]'));
   for (const el of controls) {
     const key = el.getAttribute('data-zmt-key') || '';
     if (!key || !isKnownPrefKey(key)) continue;
@@ -104,7 +105,7 @@ export function loadAndBind(doc?: Document): void {
     }
   }
 
-  const providerSelect = targetDoc.getElementById('zmt-llm-provider') as HTMLSelectElement | null;
+  const providerSelect = controls.find(el => el.getAttribute('data-zmt-key') === 'llmProvider');
   const urlInput = targetDoc.getElementById('zmt-llm-base-url') as HTMLInputElement | null;
   const keyInput = targetDoc.getElementById('zmt-llm-api-key') as HTMLInputElement | null;
   const modelInput = targetDoc.getElementById('zmt-llm-model') as HTMLInputElement | null;
@@ -208,10 +209,11 @@ export function loadAndBind(doc?: Document): void {
   for (const el of controls) {
     const key = el.getAttribute('data-zmt-key') || '';
     if (LLM_PROFILE_KEYS.has(key)) continue;
+    el.addEventListener('command', () => saveControl(el, 'command'));
+    if (el.localName === 'menulist') continue;
     el.addEventListener('input', () => saveControl(el, 'input'));
     el.addEventListener('change', () => saveControl(el, 'change'));
     el.addEventListener('blur', () => saveControl(el, 'blur'));
-    el.addEventListener('command', () => saveControl(el, 'command'));
   }
 
   // Provider switching: save old provider profile -> restore target profile or fill defaults

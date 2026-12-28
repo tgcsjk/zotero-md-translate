@@ -1336,20 +1336,24 @@ export class ReaderController {
       activeMenu = menu;
       caretBtn.setAttribute('aria-expanded', 'true');
 
-      const anchorRect = wrap.getBoundingClientRect();
-      const menuRect = menu.getBoundingClientRect();
-      const viewW = doc.defaultView?.innerWidth || 1200;
-      const viewH = doc.defaultView?.innerHeight || 800;
-      const menuW = menuRect.width || 236;
-      const menuH = menuRect.height || 260;
+      // Zotero can resize the reader just after a click while the toolbar settles.
+      const positionMenu = () => {
+        const anchorRect = wrap.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const viewW = doc.defaultView?.innerWidth || 1200;
+        const viewH = doc.defaultView?.innerHeight || 800;
+        const menuW = menuRect.width || 236;
+        const menuH = menuRect.height || 260;
 
-      const left = Math.max(8, Math.min(anchorRect.left, viewW - menuW - 8));
-      const top =
-        anchorRect.bottom + 4 + menuH <= viewH - 8
-          ? anchorRect.bottom + 4
-          : Math.max(8, anchorRect.top - menuH - 4);
-      menu.style.left = `${left}px`;
-      menu.style.top = `${top}px`;
+        const left = Math.max(8, Math.min(anchorRect.left, viewW - menuW - 8));
+        const top =
+          anchorRect.bottom + 4 + menuH <= viewH - 8
+            ? anchorRect.bottom + 4
+            : Math.max(8, anchorRect.top - menuH - 4);
+        menu.style.left = `${left}px`;
+        menu.style.top = `${top}px`;
+      };
+      positionMenu();
 
       const onOutside = (e: Event) => {
         if (!activeMenu) return;
@@ -1365,13 +1369,13 @@ export class ReaderController {
       doc.addEventListener('mousedown', onOutside, true);
       doc.addEventListener('keydown', onKey, true);
       doc.defaultView?.addEventListener('blur', onBlur);
-      doc.defaultView?.addEventListener('resize', onBlur);
+      doc.defaultView?.addEventListener('resize', positionMenu);
 
       dismissCleanup = () => {
         doc.removeEventListener('mousedown', onOutside, true);
         doc.removeEventListener('keydown', onKey, true);
         doc.defaultView?.removeEventListener('blur', onBlur);
-        doc.defaultView?.removeEventListener('resize', onBlur);
+        doc.defaultView?.removeEventListener('resize', positionMenu);
       };
     };
 
